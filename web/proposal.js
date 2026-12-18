@@ -37,7 +37,7 @@ export function editSchema(node,app,close,message) {
 }
 
 export function editRules(n,app,close,message) {
-  const ops={eq:'等于',ne:'不等于',contains:'包含',gt:'大于',gte:'不小于',lt:'小于',lte:'不大于',startsWith:'开头为',endsWith:'结尾为'};
+  const ops={eq:'等于',ne:'不等于',contains:'包含',notContains:'不包含',gt:'大于',gte:'不小于',lt:'小于',lte:'不大于',startsWith:'开头为',endsWith:'结尾为'};
   const cases=n.type==='condition'?['true']:n.cases;
   $('deskBody').innerHTML='<p class="note">同组按且或判断，依次匹配各出口，最后走兜底。应用后会替换原表达式。比较值为 JSON。</p>'+
     '<div id="groups"></div><div class="bar"><button class="primary" id="useRules">应用条件</button></div>';
@@ -187,6 +187,8 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
       (p.archive?'仅还原归档中的 JSON。请审阅全部节点、脚本和嵌套依赖。':p.source.split('\n').map((s,i)=>
         '<div data-line="'+(i+1)+'"><small>'+(i+1)+'</small><span>'+esc(s||' ')+'</span></div>').join(''))+
       '</div></section><section><h3>画布预览</h3>'+diagram(f,esc)+'<div id="nodeInfo"></div></section></div>'+
+      (p.warnings||[]).map((w,i)=>'<button class="notice" data-warning="'+i+'">'+
+        esc(w.node+' · L'+w.line+' · '+w.message)+'</button>').join('')+
       (p.issues.length?'<div class="error" id="issues">'+p.issues.map((issue,i)=>'<button data-problem="'+i+'">'+
         esc([issue.node,issue.line?'L'+issue.line:'',issue.message].filter(Boolean).join(' · '))+'</button>').join('')+'</div>':
         '<div class="success">结构和依赖检查通过。请核对每个节点、分支与原文。</div>')+
@@ -214,8 +216,13 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
       report.querySelectorAll('[data-index]').forEach(g=>g.classList.toggle('chosen',+g.dataset.index===i));
       const lines=p.sourceMap[n.id];
       highlight(Array.isArray(lines)?lines:[]);
+      const cited=Array.isArray(lines)?lines.filter(Number.isInteger).map(line=>
+        'L'+line+'  '+(p.source.split('\n')[line-1]||'无有效原文')).join('\n'):'';
       $('nodeInfo').innerHTML='<div class="bar"><strong>'+esc(n.label||n.id)+'</strong><small>'+esc(n.id)+' · '+esc(n.type)+'</small></div>'+
-        '<pre>'+esc(pretty(n))+'</pre>'+
+        (cited?'<pre>'+esc(cited)+'</pre>':'')+
+        (n.rules?'<strong>分支规则</strong><pre>'+esc(pretty(n.rules))+'</pre>':'')+
+        (n.rules?'<details><summary>完整节点配置</summary><pre>'+esc(pretty(n))+'</pre></details>':
+          '<pre>'+esc(pretty(n))+'</pre>')+
         (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">请选择</option>'+
         services.map(s=>'<option '+(s===n.service?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label>':'');
       if($('binding')) $('binding').onchange=()=>{
@@ -234,6 +241,9 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
       const issue=p.issues[+b.dataset.problem], index=f.nodes.findIndex(n=>n.id===issue.node);
       if(index>=0) select(index);
       if(issue.line) highlight([issue.line]);
+    });
+    report.querySelectorAll('[data-warning]').forEach(b=>b.onclick=()=>{
+      select(f.nodes.findIndex(n=>n.id===p.warnings[+b.dataset.warning].node));
     });
     select(0);
     function request(){

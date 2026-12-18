@@ -51,6 +51,60 @@ class WorkspaceTests(unittest.TestCase):
         self.call("restore", version=1, rev=2)
         self.assertEqual(self.call("read")["flow"]["nodes"][1]["code"], "result = data+1")
 
+    def test_revision_history_compare_restore_and_rollback(self):
+        self.call("save", flow=self.flow, rev=0)
+        self.call("publish", rev=1, note="初版")
+        self.call("grant", user="bob", rights=["view","edit"])
+        self.flow["nodes"][1]["code"] = "result = 19"
+        self.call("save", "bob", flow=self.flow, rev=1)
+        self.call("publish", rev=2)
+        self.call("save", flow=dict(self.flow, description="unpublished"), rev=2)
+        self.assertIn("result = 19", self.call("diff", version="r1", to=2)["diff"])
+        self.assertEqual(self.call("diff", version=2, to="r2")["diff"], "")
+        with self.assertRaises(PermissionError):
+            self.call("rollback", "bob", version=1, latest=2)
+        self.call("restore",version=1,rev=3)
+        self.assertEqual(self.call("trigger",key="before",input=1)["version"],2)
+        self.db.work()
+        self.call("restore",version="r3",rev=4)
+        self.assertEqual(self.call("rollback", version=1, latest=2)["version"], 3)
+        with self.assertRaisesRegex(ValueError, "发布"):
+            self.call("rollback", version=1, latest=2)
+        info = self.call("read")
+        self.assertEqual(info["flow"]["description"], "unpublished")
+        self.assertEqual(info["versions"][0]["source"], "v1")
+        self.assertEqual(info["versions"][2]["note"], "初版")
+        self.assertEqual(info["revisions"][-2]["author"], "bob")
+        self.call("restore", version="r2", rev=5)
+        self.assertEqual(self.call("read")["rev"], 6)
+        self.assertIn("unpublished", self.call("diff", version="r3")["diff"])
+        rid = self.trigger()
+        self.db.work()
+        detail = self.call("detail", id=rid)
+        self.assertEqual((detail["version"],detail["output"]), (3,2))
+
+    def test_existing_workspace_without_history(self):
+        with self.db.tx() as db:
+            db.execute("INSERT INTO drafts VALUES('check-text','alice',8,?)",(json.dumps(self.flow),))
+            db.execute("INSERT INTO versions VALUES('check-text',1,'alice',1,?)",(json.dumps(self.flow),))
+        self.db = Workspace(self.path)
+        self.assertEqual(self.call("read")["versions"][0]["note"], "")
+        self.call("save", rev=8, flow=dict(self.flow, description="new"))
+        self.assertEqual(self.call("diff",version="r8")["flow"], self.flow)
+
+    def test_restore_then_publish_does_not_mix_draft_into_release_diff(self):
+        self.publish()
+        self.publish(dict(self.flow,description="second"),rev=1)
+        self.call("save",flow=dict(self.flow,description="never released"),rev=2)
+        diff = self.call("diff",version=1,to=2)["diff"]
+        self.assertIn("second",diff)
+        self.assertNotIn("never released",diff)
+        self.call("restore",version=1,rev=3)
+        self.assertEqual(self.call("trigger",key="v2",version=0,input=2)["version"],2)
+        self.assertEqual(self.call("publish",rev=4,latest=2)["version"],3)
+        self.assertEqual(self.call("diff",version=1,to=3)["diff"],"")
+        self.assertEqual(self.call("trigger",key="v3",version=0,input=2)["version"],3)
+
     def test_dedupe_version_and_lease(self):
         self.publish()
         with ThreadPoolExecutor(4) as pool:

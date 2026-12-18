@@ -44,8 +44,11 @@ def package(flow, proof):
         raise ValueError("流程未验证或已更改，请重新运行")
     name = flow["name"]
     profiles = set()
+    connections = set()
     def scan(graph):
         for node in graph["nodes"]:
+            if node["type"] in runner.NETWORK and node.get("connection"):
+                connections.add(node["connection"])
             if node.get("profile"):
                 profiles.add(node["profile"])
             if node.get("workflow"):
@@ -76,6 +79,10 @@ and SKILLLOOM_API_KEY from the environment. Never place keys in the workflow.
     for profile in sorted(profiles):
         prefix = "SKILLLOOM_" + profile.upper()
         instructions += f"\nFor profile {profile}, set {prefix}_BASE_URL and if needed {prefix}_API_KEY.\n"
+    if connections:
+        instructions += "\nConfigure SKILLLOOM_CONNECTIONS as a JSON object keyed by connection name. "
+        instructions += "Each entry needs type, url, allowed methods (HTTP) or tools (MCP), and optional Bearer token. "
+        instructions += "Required names: "+", ".join(sorted(connections))+".\n"
     buf = io.BytesIO()
     with ZipFile(buf, "w", ZIP_DEFLATED) as z:
         z.writestr(f"{name}/SKILL.md", instructions)

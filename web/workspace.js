@@ -70,11 +70,12 @@ export async function boot(editor) {
   function showWorkspace(tab) {
     name=app.project().flow.name;
     if(name!==known) {known=name;revision=0;saved='';}
-    open('工作区 · '+account.user,[['草稿与发布',versions],['触发运行',trigger],['运行历史',history],
+    open('工作区 · '+account.user,[['版本管理',versions],['触发运行',trigger],['运行历史',history],
       ['成员权限',permissions],['AI 编排',suggest]]);
     $('tab'+tab).click();
   }
   $('workspace').onclick=()=>showWorkspace(0);
+  $('versions').onclick=()=>showWorkspace(0);
   $('fromSkill').onclick=()=>showWorkspace(4);
 }
 
@@ -140,19 +141,58 @@ async function versions() {
   const current=account.flows.find(f=>f.name===name);
   const draft=current?.rights.includes('view')?await api('read'):null;
   const list=draft?.versions||[];
+  const latest=list[0]?.version||0, revisions=draft?.revisions||[];
+  const owner=current?.rights.includes('owner'), edit=current?.rights.includes('edit');
+  const choices=[...list.map(v=>'v'+v.version),...revisions.map(r=>'r'+r.rev)];
+  const picker=(id,label,selected)=>'<label class="field">'+label+'<select id="'+id+'">'+
+    choices.map(ref=>'<option '+(ref===selected?'selected':'')+'>'+ref+'</option>').join('')+'</select></label>';
+  const ref=id=>value(id).startsWith('r')?value(id):Number(value(id).slice(1));
   const flow=app.project().flow;
   const same=draft && JSON.stringify(flow)===saved && revision===draft.rev;
-  body('<div class="pair"><div><h3>当前画布 · '+esc(name)+'</h3>'+
-    note('服务器草稿 '+(current?'r'+current.rev:'尚未创建')+' · '+(same?'已同步':'未同步'))+
-    bar(button('inspect','结构检查')+button('persist','保存草稿','primary')+(current?.rights.includes('owner')?button('publish','发布版本'):''))
+  body('<div class="pair"><div><h3>'+esc(name)+'</h3>'+
+    note('服务器草稿 '+(current?'r'+current.rev:'尚未创建')+' · '+(same?'已同步':'未同步')+
+      (latest?' · 默认运行 v'+latest:''))+
+    bar(button('inspect','检查画布')+(!current||edit?button('persist','保存草稿','primary'):''))+
+    (owner?field('releaseNote','发布或回滚说明 · 选填')+bar(button('publish','发布版本')):'')
     +note('首次保存后你是所有者。修改已有草稿前请先载入。发布前会校验结构和权限，实际执行请使用触发运行。')+
-    '</div><div><h3>工作区草稿</h3>'+account.flows.map((f,i)=>bar('<strong>'+esc(f.name)+'</strong>'+
+    '</div><div class="draftList"><h3>工作区草稿</h3>'+account.flows.map((f,i)=>bar('<strong>'+esc(f.name)+'</strong>'+
       '<small>r'+f.rev+' · '+esc(f.owner)+'</small>'+(f.rights.includes('view')?button('load'+i,'载入','chip'):'')+
-      button('select'+i,'管理','chip'))).join('')+'</div></div><div class="separator"></div><h3>已发布版本</h3>'+
-    (!list.length?note('当前流程暂无可查看的版本。'):list.map(v=>bar('<strong>v'+v.version+'</strong> '+date(v.created)+
-      ' · '+esc(v.author)+button('diff'+v.version,'对比草稿','chip')+button('try'+v.version,'节点调试','chip')+
-      button('restore'+v.version,'恢复为草稿','chip'))).join(''))+
-    '<div id="comparison"></div>');
+      button('select'+i,'管理','chip'))).join('')+'</div></div><div class="separator"></div>'+
+    (choices.length>1?'<div class="bar compareVersions">'+picker('compareFrom','从 · 发布版 v / 草稿 r',choices[0])+
+      picker('compareTo','到 · 已保存的快照','r'+draft.rev)+button('compare','对比版本')+'</div>':'')+
+    '<div id="comparison"></div><h3>已发布版本</h3>'+
+    (!list.length?note('当前流程暂无可查看的版本。'):list.map(v=>'<section class="release">'+
+      bar('<strong>v'+v.version+(latest===v.version?' · 最新':'')+'</strong> '+date(v.created)+
+      ' · '+esc(v.author)+(v.source?' · 来自 '+esc(v.source):'')+'<span class="spacer"></span>'+
+      button('view'+v.version,'查看','chip')+(current.rights.includes('run')?button('try'+v.version,'节点调试','chip'):'')+
+      (edit?button('restore'+v.version,'恢复为草稿','chip'):'')+
+      (owner&&v.version<latest?button('rollback'+v.version,'回滚发布','chip'):''))+
+      (v.note?'<p>'+esc(v.note)+'</p>':'')+'</section>').join(''))+
+    (revisions.length?'<details id="revisionList"><summary>草稿历史 · '+revisions.length+' 份</summary>'+
+      revisions.map(r=>bar('<strong>r'+r.rev+'</strong>'+(r.created?date(r.created)+' · '+esc(r.author):'升级前草稿')+
+        (r.source?' · 恢复自 '+esc(r.source):'')+button('view-r'+r.rev,'查看','chip')+
+        (edit&&r.rev!==draft.rev?button('restore-r'+r.rev,'恢复为草稿','chip'):''))).join('')+'</details>':''));
+  const display=html=>{
+    $('comparison').innerHTML=html;
+    $('comparison').scrollIntoView({block:'nearest'});
+  };
+  click('compare',async()=>{
+    const from=value('compareFrom'),to=value('compareTo');
+    const result=await api('diff',{version:ref('compareFrom'),to:ref('compareTo')});
+    display('<h3>'+from+' → '+to+'</h3>'+block(result.diff||'无差异'));
+  });
+  function snapshotActions(id,version) {
+    click('view'+id,async()=>{
+      const {flow}=await api('diff',{version,to:version});
+      display('<h3>只读快照 · '+(typeof version==='number'?'v':'')+version+'</h3>'+block(flow));
+    });
+    click('restore'+id,async()=>{
+      if(!confirm('恢复为新草稿并替换当前画布？默认运行版本保持不变。')) return;
+      await api('restore',{version,rev:draft.rev});
+      const d=await api('read');load(d.flow,d.rev,d.origin);
+    });
+  }
+  revisions.forEach(r=>snapshotActions('-r'+r.rev,'r'+r.rev));
   click('inspect',async()=>{await api('inspect',{flow});message('结构、映射与依赖检查通过。字段值将在运行时检查。');});
   click('persist',async()=>{
     if(flow.name!==name) throw Error('请先载入目标草稿');
@@ -161,7 +201,7 @@ async function versions() {
   });
   click('publish',async()=>{
     if(!same) throw Error('请先保存或载入最新的服务器草稿');
-    const v=await api('publish',{rev:revision});await versions();message('已发布 v'+v.version);
+    const v=await api('publish',{rev:revision,latest,note:value('releaseNote')});await versions();message('已发布 v'+v.version);
   });
   account.flows.forEach((f,i)=>{
     click('load'+i,async()=>{
@@ -171,7 +211,12 @@ async function versions() {
     click('select'+i,()=>{name=f.name;known=name;revision=0;saved='';return versions();});
   });
   list.forEach(v=>{
-    click('diff'+v.version,async()=>{$('comparison').innerHTML=block((await api('diff',{version:v.version})).diff||'无差异');});
+    snapshotActions(v.version,v.version);
+    click('rollback'+v.version,async()=>{
+      if(!confirm('将 v'+v.version+' 重新发布为 v'+(latest+1)+'？默认运行和跟随最新版的定时任务将切换。草稿保持不变。')) return;
+      const result=await api('rollback',{version:v.version,latest,note:value('releaseNote')});
+      await versions();message('已从 v'+v.version+' 回滚发布为 v'+result.version);
+    });
     click('try'+v.version,async()=>{
       const {flow}=await api('diff',{version:v.version});
       const choices=flow.nodes.filter(n=>!['business','wait','approval'].includes(n.type));
@@ -180,14 +225,10 @@ async function versions() {
         area('testValue','data · JSON',app.project().input)+area('upstream','inputs · JSON','{}',2)+
         bar(button('testVersion','运行选中节点'))+'<div id="debugOut"></div>';
       click('testVersion',async()=>{
-        if(!confirm('此操作会实际执行所选版本的脚本或模型，确认运行？')) return;
+        if(!confirm('此操作会实际执行脚本、模型或外部请求，可能产生写入。确认运行？')) return;
         $('debugOut').innerHTML=block(await api('debugVersion',{version:v.version,node:value('target'),
           input:JSON.parse(value('testValue')),inputs:JSON.parse(value('upstream'))}));
       });
-    });
-    click('restore'+v.version,async()=>{
-      if(!confirm('从该版本恢复工作区草稿并替换当前画布？')) return;
-      await api('restore',{version:v.version,rev:draft.rev});const d=await api('read');load(d.flow,d.rev);
     });
   });
 }
@@ -211,7 +252,7 @@ async function history() {
     h.jobs.map((j,i)=>bar('每 '+j.period+' 秒 · '+(j.version?'v'+j.version:'最新')+
       (j.due?' · 下次 '+date(j.due):' · 已停用，请检查权限和依赖后重建')+button('stop'+i,'取消定时','danger'))).join('')+
     (h.runs.length?h.runs.map((r,i)=>bar('<b>'+states[r.status]+'</b> v'+r.version+' · '+date(r.created)+' · '+esc(r.actor)+' <code>'+r.id+'</code>'+
-    button('run'+i,'查看详情','chip'))).join(''):note('暂无运行。先在草稿与发布中发布，再触发运行。')));
+    button('run'+i,'查看详情','chip'))).join(''):note('暂无运行。先在版本管理中发布，再触发运行。')));
   click('refresh',history);
   h.jobs.forEach((j,i)=>click('stop'+i,async()=>{await api('unschedule',{id:j.id});await history();}));
   h.runs.forEach((r,i)=>click('run'+i,()=>detail(r.id)));
@@ -282,7 +323,7 @@ export const desk={
   debug(n,input) {
     open('单节点调试 · '+n.id);
     body(area('data','data · JSON',input)+area('inputs','inputs · 上游 ID 对象','{}',2)+
-      bar(button('probe','运行此节点','primary'))+note('会真实运行脚本或调用模型。此结果不能解锁整图导出。')+'<div id="result"></div>');
+      bar(button('probe','运行此节点','primary'))+note('会实际执行脚本、模型或外部请求，可能产生写入。此结果不能解锁整图导出。')+'<div id="result"></div>');
     click('probe',async()=>{
       $('result').innerHTML=block(await api('debug',{node:n,input:JSON.parse(value('data')),inputs:JSON.parse(value('inputs'))}));
     });

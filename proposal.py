@@ -50,11 +50,14 @@ Omit mapping to pass through. Each output links once, except parallel.out fans o
 Start/end/join/llm may set fields: {"text":{"type":"string","required":true}}. Types string,
 integer,number,boolean,array,object. Optional default. Declare required data. Never assume a missing value.
 condition has ports true,false and rules:[{"mode":"all","tests":[{"field":"text","op":"contains","value":"x"}]}].
-mode all/any. Operators eq,ne,gt,gte,lt,lte,contains,startsWith,endsWith. branch has cases:["A","B"] and
+mode all/any. Operators eq,ne,gt,gte,lt,lte,contains,notContains,startsWith,endsWith. branch has cases:["A","B"] and
 one rule per case, in order. Its ports are those case names plus default. parallel splits, join combines.
 python uses code "result = ..." with literal data, data lookups or simple arithmetic. No calls or imports.
 llm uses prompt with {{data}}. skill uses instructions for a text-only skill. Do not specify credentials or models.
-Any external script, executable skill or service must be a business node with reference copied verbatim
+Only for an explicit URL and operation in the source, use type http with url, method, optional query, headers,
+body, or type mcp with url, tool, arguments. Use JSON objects with "{{data.field}}" values, no credentials.
+Copy URL and operation exactly and cite both. Never choose a named connection.
+Any other external script, executable skill or service must be a business node with reference copied verbatim
 from the source and config {}. Never fabricate its implementation. Use dependencies:[{"reference":"scripts/a.py",
 "line":3}] for external requirements, including unresolved ones. Never silently omit a dependency.
 Keep all actions as a proposed graph only. Do not invent actions. Max 60 nodes. Use the source language."""
@@ -64,12 +67,17 @@ def ticket(source):
     lines = source.splitlines()
     require(len(lines)==4 and "工单" in lines[0] and "text" in lines[1]
             and "紧急" in lines[2] and "普通" in lines[3], "离线示例仅演示工单分级，其他说明请选择模型")
-    keyword = re.search(r'包含\s*[「“"]([^」”"]+)[」”"]',lines[2])
-    require(keyword, "工单示例需指定一个包含关键词")
-    rule = dict(mode="all",tests=[dict(field="text",op="contains",value=keyword[1])])
+    match = re.fullmatch(r'(?:若|如果)\s*(不?包含)\s*(?:「([^」]+)」|“([^”]+)”|"([^"]+)")'
+                         r'\s*[,，]?\s*(?:则)?标(?:记)?为紧急[。.]?',lines[2].strip())
+    require(match and re.fullmatch(r"(?:其余|否则)标(?:记)?为普通(?:[，,]\s*返回优先级)?[。.]?",lines[3].strip()),
+            "无法确定条件，请使用“若包含”或“若不包含”指定一个关键词，其他说明请选择模型")
+    keyword = next(v for v in match.groups()[1:] if v)
+    require(keyword.strip(),"关键词不能为空")
+    op = "notContains" if match[1]=="不包含" else "contains"
+    rule = dict(mode="all",tests=[dict(field="text",op=op,value=keyword)])
     field = dict(type="string",required=True)
     nodes = [dict(id="start",type="start",label="读取工单",fields={"text":field}),
-             dict(id="check",type="condition",label="包含"+keyword[1]+"？",rules=[rule]),
+             dict(id="check",type="condition",label=match[1]+keyword+"？",rules=[rule]),
              dict(id="high",type="python",label="标记为紧急",code='result = {"priority":"high"}'),
              dict(id="normal",type="python",label="标记为普通",code='result = {"priority":"normal"}'),
              dict(id="end",type="end",label="返回优先级",fields={"priority":field})]
@@ -95,12 +103,17 @@ def layout(nodes,edges):
     columns = defaultdict(list)
     for n in nodes:
         columns[depth[n["id"]]].append(n)
+    def height(n):
+        # Canvas positions are top-left corners. Match height() in web/app.js.
+        ports = len(n.get("cases",[]))+1 if n["type"]=="branch" else 2 if n["type"]=="condition" else 1
+        return 72+27*ports if ports>1 else 106
+    gap = 44
     for x,col in columns.items():
-        heights = [max(150,115+27*len(n.get("cases",[]))) for n in col]
-        y = -sum(heights)//2
+        heights = [height(n) for n in col]
+        y = -(sum(heights)+gap*(len(col)-1))//2
         for n,h in zip(col,heights):
-            n.update(x=x*252,y=y+h//2)
-            y += h
+            n.update(x=x*252,y=y)
+            y += h+gap
 
 
 def sections(config,source):
@@ -188,6 +201,8 @@ def generate(store,user,b,source):
             node.update(profile=config["id"],model=config["model"])
         if node.get("type") == "business":
             node.pop("service",None)
+        if node.get("type") in runner.NETWORK:
+            node.pop("connection",None)
     return plan
 
 
@@ -215,7 +230,7 @@ def review(store,user,plan,source,db=None,archive=False):
     lines = source.split("\n")
     mapping = plan.get("sourceMap",{})
     require(isinstance(mapping,dict),"sourceMap 需要对象")
-    issues = []
+    issues, warnings = [], []
     def issue(text,node=None,line=None):
         issues.append(dict(message=text,node=node,line=line))
     dependencies = {}
@@ -246,6 +261,10 @@ def review(store,user,plan,source,db=None,archive=False):
             if not (isinstance(positions,list) and positions and
                     all(type(p) is int and 1<=p<=len(lines) and lines[p-1].strip() for p in positions)):
                 issue("缺少有效原文行号",i)
+            elif n["type"] in ("condition","branch") and all(
+                    re.match(r"^\s{0,3}#{1,6}\s+",lines[p-1]) or
+                    (p<len(lines) and re.fullmatch(r"\s*(?:=+|-+)\s*",lines[p])) for p in positions):
+                warnings.append(dict(node=i,line=positions[0],message="判断只引用了标题，请核对条件并补充规则正文行号"))
             try:
                 if n["type"] in ("condition","branch"):
                     require("rules" in n,"请配置可视化条件")
@@ -258,6 +277,15 @@ def review(store,user,plan,source,db=None,archive=False):
                                 for test in group["tests"]:
                                     path = test["field"]
                                     require(path=="$" or path.split(".")[0] in fields, "条件引用了未声明字段 · "+path)
+                if n["type"] in runner.NETWORK:
+                    cited = "\n".join(lines[p-1] for p in positions)
+                    url = n["url"]
+                    op = n["tool"] if n["type"]=="mcp" else n.get("method","GET")
+                    require(re.search(r"(?<![a-zA-Z0-9_./])"+re.escape(url)+r"""(?=$|[\s)\]>"'，。；\x60])""",cited),
+                            "服务地址必须与引用的原文一致")
+                    require(re.search(r"(?<![a-zA-Z0-9_.-])"+re.escape(op)+r"(?![a-zA-Z0-9_.-])",cited.replace(url,"")),
+                            "请在原文中明确 HTTP 方法或 MCP 工具名")
+                    bound.add(url)
                 if n["type"] == "business":
                     ref = n.get("reference","")
                     require(ref and ref in source,"外部依赖需给出原文引用")
@@ -268,14 +296,14 @@ def review(store,user,plan,source,db=None,archive=False):
                     require(n.get("profile") and "tools" not in n and "workflow" not in n,
                             "请选择已授权模型，外部 Skill 需绑定服务")
                 require(n["type"] in ("start","end","condition","branch","python","llm","skill",
-                                      "parallel","join","business"),"当前提案不支持此节点")
+                                      "parallel","join","business","http","mcp"),"当前提案不支持此节点")
                 validate_code(n,source)
             except (ValueError,TypeError,SyntaxError,KeyError,IndexError,AttributeError) as exc:
                 issue(str(exc),i)
         try:
             store.check({"nodes":[n]},user,db)
         except PermissionError:
-            issue("缺少模型或业务服务权限",i)
+            issue("缺少模型、连接或业务服务权限",i)
         except (KeyError,ValueError,TypeError) as exc:
             issue(str(exc),i)
     for ref,line in dependencies.items():
@@ -289,5 +317,5 @@ def review(store,user,plan,source,db=None,archive=False):
         issue(msg,ident if ident in ids else None)
     if not archive:
         layout(nodes,edges)
-    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,archive=archive,
+    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,warnings=warnings,archive=archive,
                 dependencies=[dict(reference=r,line=l) for r,l in dependencies.items()])

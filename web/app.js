@@ -34,6 +34,8 @@ paths.iterate = 'M3 11a9 9 0 1 1 2 7M3 4v7h7';
 paths.wait = 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2';
 paths.approval = 'M5 3h14v18H5zM8 12l3 3 5-6';
 paths.business = 'M4 7h16v13H4zM9 7V4h6v3M4 12h16M12 10v4';
+paths.http = 'M12 2a10 10 0 1 0 .01 0M2 12h20M12 2q-9 10 0 20 9-10 0-20';
+paths.mcp = 'M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4';
 document.querySelectorAll('[data-i]').forEach(el => el.outerHTML = icon(el.dataset.i));
 
 const types = {
@@ -50,10 +52,14 @@ const types = {
   approval:['人工审批','Review','#ac602b','#fff2da','等待所有者审批'],
   wait:['定时等待','Wait','#8861a8','#f4ebfd','到期继续'],
   business:['业务服务','Service','#107676','#def6f5','调用已注册服务'],
+  http:['HTTP 请求','HTTP','#2267af','#e5f2ff','请求外部接口'],
+  mcp:['MCP 工具','MCP','#8b4a97','#f6e9fb','调用远程工具'],
 };
 const theme = t => '--tone:'+types[t][2]+';--pale:'+types[t][3];
 const tile = t => '<span class="tile" style="'+theme(t)+'">'+icon(t,20)+'</span>';
 const defaults = {
+  http:{url:'',method:'GET',timeout:30,headers:'{}',query:'{}'},
+  mcp:{url:'',tool:'',timeout:30,arguments:''},
   python:{code:'result = data'}, llm:{model:'gpt-4o-mini',prompt:'请总结以下内容：\n{{data}}'},
   condition:{expression:'bool(data)'},branch:{expression:'data["category"]',cases:['A','B']},
   iterate:{code:'result = data + 1',until:'data >= 3',rounds:5},
@@ -76,7 +82,18 @@ const ports = n => {
   if(n.type==='branch') return [...n.cases,'default'];
   return ['out'];
 };
+// Match the top-left layout in proposal.layout, including the default port.
 const height = n => ports(n).length>1 ? 72+ports(n).length*27 : 106;
+function separateOverlaps(nodes) {
+  const placed=[];
+  for(const n of [...nodes].sort((a,b)=>a.y-b.y)) {
+    for(const p of placed) {
+      if(Math.abs(p.x-n.x)<width && n.y<p.y+height(p) && p.y<n.y+height(n)) n.y=p.y+height(p)+44;
+    }
+    placed.push(n);
+    placed.sort((a,b)=>a.y-b.y);
+  }
+}
 const portY = (n,i) => ports(n).length>1 ? 76+i*27 : height(n)/2;
 function notify(message) {
   clearTimeout(timer);
@@ -102,8 +119,9 @@ function changed() {
   run=null; error=''; logs=false;
   saveLocal(); render();
 }
-function replaceProject(project) {
+function replaceProject(project,imported=false) {
   flow=structuredClone(project.flow);
+  if(imported) separateOverlaps(flow.nodes);
   input=project.input;
   pending=null;
   selected=startNode()?.id || flow.nodes[0]?.id;
@@ -116,12 +134,12 @@ function restore(from,to) {
 }
 function newProject(project) {
   if(!confirm('替换当前草稿？可使用撤销恢复，重要流程建议先下载 JSON。')) return;
-  checkpoint(); replaceProject(project);
+  checkpoint(); replaceProject(project,true);
 }
 function palette() {
   $('types').replaceChildren();
   const query=$('search').value.trim().toLowerCase();
-  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill']],['流程控制',['condition','branch','parallel','join','iterate']],['工作区专用',['approval','wait','business']]]) {
+  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill','http','mcp']],['流程控制',['condition','branch','parallel','join','iterate']],['工作区专用',['approval','wait','business']]]) {
     const matches=list.filter(t=>[t,...types[t]].join(' ').toLowerCase().includes(query));
     if(!matches.length) continue;
     $('types').insertAdjacentHTML('beforeend','<div class="group">'+title+'</div>');
@@ -224,6 +242,7 @@ function drawNodes() {
   $('nodes').innerHTML=flow.nodes.map(n=>{
     const info=types[n.type], status=run?.trace.find(t=>t.id===n.id)?.status;
     const labels={start:'JSON 输入',parallel:flow.edges.filter(e=>e.source===n.id).length+' 条并行路径',
+      http:(n.method||'GET')+' · '+(n.url||'待配置'),mcp:n.tool||'待选择工具',
       llm:n.model,skill:n.workflow?.name||('instructions' in n?'SKILL.md':'待导入 Skill'),end:'JSON 输出'};
     const outputs=ports(n);
     const port=(side,y,label,linked)=>'<button class="port '+side+(linked?' linked':'')+
@@ -262,6 +281,47 @@ function modelFields(n) {
     '</select></label><button id="manage">管理模型配置</button>'+field('模型 ID','model',n.model)+
     '<div class="pair">'+field('温度 · 0–2','temperature',n.temperature??'')+field('最大输出','maxTokens',n.maxTokens??'')+'</div>';
 }
+function networkFields(n) {
+  const mcp=n.type==='mcp', method=n.method||'GET';
+  const json=(key,label)=>field(label,key,typeof n[key]==='string'?n[key]:pretty(n[key]),3,true);
+  let html=field(mcp?'MCP 地址 · Streamable HTTP':'请求地址 · 不含查询参数','url',n.url)+
+    '<div class="pair">'+field(team?'连接名称 · 必填':'连接名称 · 可选','connection',n.connection)+
+    field('超时 · 秒','timeout',n.timeout??30)+'</div>'+
+    note('密钥仅在服务器的 SKILLLOOM_CONNECTIONS 中配置。节点内容会随工作流导出。');
+  if(mcp) {
+    html+='<button id="discover" class="outline">获取工具列表</button><div id="discovered"></div>'+
+      field('工具名 · 可手动填写','tool',n.tool)+json('arguments','工具参数 · JSON 对象，留空传入 data')+
+      note('优先返回 structuredContent，否则返回 content 数组。');
+  } else {
+    html+='<label class="field">请求方法<select data-field="method">'+
+      ['GET','POST','PUT','PATCH','DELETE','HEAD'].map(m=>'<option '+(method===m?'selected':'')+'>'+m+'</option>').join('')+
+      '</select></label>'+json('query','查询参数 · JSON 对象')+json('headers','请求头 · JSON 对象');
+    if(!['GET','HEAD'].includes(method)||n.body) html+=json('body','请求体 · JSON，留空传入 data');
+    html+=note('成功返回 status 和 body。非 2xx 响应会中止执行。');
+  }
+  return html+note('用完整的 JSON 字符串引用输入，如 {"id":"{{data.id}}"}。字段保留原类型。');
+}
+async function discoverTools(event) {
+  const button=event.currentTarget, box=$('discovered'), n=node(selected);
+  const request={type:'mcp',url:n.url,connection:n.connection,timeout:n.timeout};
+  button.disabled=true;box.textContent='正在读取工具…';
+  try {
+    const {tools}=await post('api/mcp-tools',{node:request});
+    if(!box.isConnected||Object.keys(request).some(k=>request[k]!==n[k])) return;
+    if(!tools.length) {box.textContent='没有可用工具';return;}
+    box.innerHTML='<label class="field">选择工具<select id="toolList"><option value="">请选择</option>'+
+      tools.map((t,i)=>'<option value="'+i+'">'+escapeHTML(t.name)+'</option>').join('')+'</select></label><div></div>';
+    $('toolList').onchange=e=>{
+      const t=tools[e.target.value];
+      if(!t) return;
+      const input=$('details').querySelector('[data-field=tool]');
+      input.value=t.name;input.dispatchEvent(new Event('input',{bubbles:true}));
+      box.lastElementChild.innerHTML=note(escapeHTML(t.description))+'<details><summary>参数结构</summary><pre>'+
+        escapeHTML(pretty(t.inputSchema))+'</pre></details>';
+    };
+  } catch(e) {box.textContent=e.message;}
+  finally {button.disabled=false;}
+}
 function inspector(n) {
   if(!n) return note('在画布上选择节点，或从节点库添加。');
   let html='<div class="row">'+tile(n.type)+'<div><h2>'+types[n.type][0]+'</h2><div class="muted">ID · '+
@@ -280,6 +340,8 @@ function inspector(n) {
       Object.entries({steps:'总步数',models:'模型请求',tokens:'输出预留',tools:'工具调用'}).map(([k,v])=>
         field(v,'budget-'+k,flow.budget?.[k]??({steps:500,models:30,tokens:65536,tools:60})[k])).join('')+
       '</div>'+note('嵌套和重试共享预算。每次模型请求按最大输出预留 token。');
+  } else if(['http','mcp'].includes(n.type)) {
+    html+=networkFields(n);
   } else if(n.type==='python') {
     html+=field('Python 3 脚本','code',n.code,11,true)+note('从 data 读取输入，将结果赋给 result。可用 inputs 按上游节点 ID 取值。脚本限时 30 秒。');
   } else if(n.type==='llm') {
@@ -355,6 +417,7 @@ function render() {
   if($('attach')) $('attach').onclick=()=>openFile(selected);
   if($('bind')) $('bind').onclick=()=>openFile(selected,true);
   if($('debug')) $('debug').onclick=()=>desk.debug(node(selected),input);
+  if($('discover')) $('discover').onclick=discoverTools;
   if($('manage')) $('manage').onclick=()=>$('models').click();
   if($('provider')) $('provider').onchange=e=>{
     checkpoint();applyProfile(node(selected),profiles.find(p=>p.id===e.target.value));changed();
@@ -374,11 +437,13 @@ $('details').addEventListener('input',e=>{
   if(key==='input') {input=v;if($('testExample')) $('testExample').value='';}
   else if(key==='name'||key==='description') flow[key]=v;
   else if(key.startsWith('budget-')) (flow.budget??={})[key.slice(7)]=Number(v);
-  else if(['maxTokens','temperature','seconds','rounds'].includes(key)) {
+  else if(['maxTokens','temperature','seconds','rounds','timeout'].includes(key)) {
     if(v==='') delete n[key]; else n[key]=Number(v);
   }
   else if(key==='cases') n.cases=v.split(/[,，]/).map(s=>s.trim()).filter(Boolean);
   else n[key]=v;
+  if($('discovered')&&['url','connection','timeout'].includes(key)) $('discovered').replaceChildren();
+  if(key==='method') {changed();return;}
   pending=null; run=null; error='';
   saveLocal(); status(); drawNodes();
 });
@@ -539,7 +604,7 @@ $('run').onclick=async()=>{
   if(busy) return;
   let value;
   try {value=JSON.parse(input);} catch {notify('请在开始节点填写合法 JSON，字符串须加双引号');return;}
-  if(!confirm('仅运行你信任的工作流。Python 脚本和表达式可访问本机文件与网络，LLM 会将提示词发送给模型服务。确认运行？')) return;
+  if(!confirm('仅运行你信任的工作流。脚本可访问文件与网络，模型、HTTP 和 MCP 会向外部服务发数据，可能产生写入。确认运行？')) return;
   const snapshot=current();
   busy=true; logs=true; run=null; error=''; render();
   try {
@@ -559,7 +624,7 @@ $('export').onclick=async()=>{
     if(proof===run?.proof) download(blob,name+'.zip');
   } catch(e) {notify(e.message);run=null;render();}
 };
-await boot({post,escapeHTML,render,checkImport,project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project);},
+await boot({post,escapeHTML,render,checkImport,project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project,true);},
   mutate:action=>{checkpoint();action(flow);changed();}});
 palette();
 try {

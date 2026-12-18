@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import runner
+import proposal
 import studio
 from workspace import Workspace
 
@@ -43,6 +44,39 @@ class ProposalTests(unittest.TestCase):
         for value in ({},{"text":None},{"text":1},"text"):
             with self.assertRaisesRegex(ValueError,"text"):
                 runner.execute(flow,value)
+
+    def test_negative_ticket_preserves_polarity_in_export(self):
+        negative = TICKET.replace("若包含","若不包含")
+        p = self.api("skill-proposal",source=negative,mode="offline")
+        self.assertFalse(p["issues"])
+        for text, priority in [("登录闪退","normal"),("修改头像","high")]:
+            value = {"text":text}
+            result = studio.verify(p["flow"],value)
+            self.assertEqual(result["output"],{"priority":priority})
+            archived = studio.unpack(studio.package(p["flow"],result["proof"]))
+            self.assertEqual(runner.execute(archived,value)["output"],result["output"])
+        for ambiguous in ["若并非不包含","若可能包含","若包含其他词或包含"]:
+            with self.assertRaises(ValueError):
+                self.api("skill-proposal",source=TICKET.replace("若包含",ambiguous),mode="offline")
+
+    def test_heading_only_condition_warning_and_invalid_line(self):
+        p = self.proposal()
+        p["sourceMap"]["check"] = [1]
+        r = self.api("skill-proposal-check",**p)
+        self.assertFalse(r["issues"])
+        self.assertEqual((r["warnings"][0]["node"],r["warnings"][0]["line"]),("check",1))
+        p["sourceMap"]["check"] = [1,3]
+        self.assertFalse(self.api("skill-proposal-check",**p)["warnings"])
+        p["sourceMap"]["check"] = [5]
+        self.assertTrue(self.api("skill-proposal-check",**p)["issues"])
+
+    def test_branch_layout_uses_top_left_and_all_ports(self):
+        for count in (1,5,9):
+            nodes=[dict(id="decide",type="branch",cases=list(range(count))),
+                   dict(id="route0",type="python"),dict(id="other",type="condition")]
+            proposal.layout(nodes,[])
+            self.assertGreaterEqual(nodes[1]["y"]-nodes[0]["y"],72+27*(count+1))
+            self.assertGreaterEqual(nodes[2]["y"]-nodes[1]["y"],106)
 
     def test_scrub_before_chat_and_recheck_permission(self):
         p = self.proposal()

@@ -9,7 +9,7 @@ async function test(page) {
   page.on('dialog', dialog => dialog.accept());
   await page.goto(process.env.STUDIO_URL || 'http://127.0.0.1:8765/');
   await page.waitForSelector('.node');
-  assert.equal(await page.locator('.palette').count(), 13);
+  assert.equal(await page.locator('.palette').count(), 15);
   assert.equal(await page.locator('.node').count(), 6);
   assert(await page.isDisabled('#export'));
   if (process.env.SCREENSHOT) await page.screenshot({path: process.env.SCREENSHOT});
@@ -23,6 +23,14 @@ async function test(page) {
   assert.match(await page.innerText('#sourcePane .mark'), /闪退/);
   await page.locator('[data-index="1"]').blur();
   if (process.env.PROPOSAL_SCREENSHOT) await page.screenshot({path: process.env.PROPOSAL_SCREENSHOT});
+  await page.click('#advanced summary');
+  const plan=JSON.parse(await page.inputValue('#planJson'));
+  plan.sourceMap.check=[1];
+  await page.fill('#planJson',JSON.stringify(plan));
+  await page.click('#recheck');
+  await page.click('[data-warning="0"]');
+  assert.match(await page.innerText('#sourcePane .mark'),/工单分级/);
+  assert.match(await page.innerText('#nodeInfo'),/L1.*工单分级/);
   await page.click('#closeDesk');
   assert.equal(await page.locator('.node').count(),6);
 
@@ -73,13 +81,72 @@ async function test(page) {
   await choose('#attach', {name: 'SKILL.md', mimeType: 'text/markdown', buffer: Buffer.from('Translate.')});
   assert.equal(await page.inputValue('[data-field=instructions]'), 'Translate.');
   assert(await page.isDisabled('#export'));
-  for (const [name, field] of [['LLM 模型','model'], ['判断','expression'], ['分支','cases']]) {
+  for (const [name, field] of [['LLM 模型','model'], ['判断','expression'], ['分支','cases'],
+                               ['HTTP 请求','method'], ['MCP 工具','tool']]) {
     await page.click('[title="'+name+'"]');
     await page.waitForSelector('[data-field="'+field+'"]');
     await page.click('#delete');
   }
   assert.deepEqual(errors, []);
   console.log('Editor smoke test passed');
+  const legacy={name:'legacy',description:'Existing overlapping positions',edges:[],
+    nodes:[{type:'branch',cases:['a','b','c','d','e'],id:'decide',x:252,y:-75},
+           {type:'python',id:'route0',code:'result = data',x:252,y:125},
+           {type:'start',id:'start',x:0,y:0}]};
+  await page.click('#files');
+  await choose('#load',{name:'legacy.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(legacy))});
+  await page.waitForSelector('[data-id=route0]');
+  const upper=await page.locator('[data-id=decide]').boundingBox();
+  const lower=await page.locator('[data-id=route0]').boundingBox();
+  assert(lower.y>=upper.y+upper.height,'Imported branch overlaps route0');
+  assert.equal(await page.locator('[data-id=start]').evaluate(n=>n.style.top),'0px');
+  if (process.env.TEST_NETWORK_URL) {
+    await page.click('#files');await page.click('#new');
+    await page.fill('[data-field=name]', 'network-'+Date.now());
+    await page.fill('[data-field=description]', 'Echo an integer');
+    await page.fill('[data-field=input]', '{"count":7}');
+    await page.click('[title="HTTP 请求"]');
+    await page.fill('[data-field=url]', process.env.TEST_NETWORK_URL+'/echo');
+    await page.selectOption('[data-field=method]', 'POST');
+    await page.fill('[data-field=body]', '{"n":"{{data.count}}"}');
+    await page.click('[title="MCP 工具"]');
+    await page.fill('[data-field=url]', process.env.TEST_NETWORK_URL+'/mcp');
+    await page.click('#discover');
+    await page.selectOption('#toolList',{label:'echo'});
+    assert.equal(await page.inputValue('[data-field=tool]'),'echo');
+    await page.fill('[data-field=arguments]', '{"value":"{{data.body.data.n}}"}');
+    for (const [a,b] of [['start','http'],['http','mcp'],['mcp','end']]) {
+      await page.click('[data-id^='+a+'] .out');
+      await page.click('[data-id^='+b+'] .in');
+    }
+    assert.deepEqual(await run(),{value:7});
+    for (const release of [1,2]) {
+      await page.click('#files');await page.click('#versions');
+      await page.click('#persist');await page.waitForSelector('#message:text("草稿已保存")');
+      await page.fill('#releaseNote','Echo '+release);
+      await page.click('#publish');await page.waitForSelector('#message:text("已发布 v'+release+'")');
+      if (release===1) {
+        await page.click('#closeDesk');await page.click('[data-id^=mcp] .nodeTitle');
+        await page.fill('[data-field=label]', 'Echo new');
+      }
+    }
+    await page.selectOption('#compareFrom','v1');await page.selectOption('#compareTo','v2');
+    await page.click('#compare');
+    await page.waitForSelector('#comparison pre:text("Echo new")');
+    await page.click('#view1');
+    await page.waitForSelector('#comparison h3:text("只读快照")');
+    assert.doesNotMatch(await page.innerText('#comparison pre'), /Echo new/);
+    if(process.env.VERSION_SCREENSHOT) await page.screenshot({path:process.env.VERSION_SCREENSHOT});
+    await page.click('#rollback1');await page.waitForSelector('#message:text("v3")');
+    await page.click('#revisionList summary');
+    await page.click('#restore-r1');
+    await page.waitForSelector('#desk',{state:'hidden'});
+    assert.doesNotMatch(await page.innerText('#nodes'), /Echo new/);
+    await page.fill('[data-field=input]', '{"count":7}');
+    assert.deepEqual(await run(),{value:7});
+    assert.deepEqual(errors, []);
+    console.log('Network workflow and version history smoke tests passed');
+  }
   if (process.env.TEST_MODEL_URL) {
     await page.click('#models');
     await page.fill('#label', 'Smoke local');

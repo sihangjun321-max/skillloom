@@ -14,13 +14,16 @@ from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from graphlib import TopologicalSorter
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 
 TIMEOUT = 30
 TYPES = {"start", "end", "parallel", "condition", "branch", "llm", "skill", "python"}
 HOSTED = {"wait", "approval", "business"}
-TYPES.update(HOSTED | {"iterate", "join"})
+NETWORK = {"http","mcp"}
+TYPES.update(HOSTED | NETWORK | {"iterate", "join"})
 LIMITS = dict(steps=500, models=30, tokens=65536, tools=60)
 
 
@@ -40,7 +43,7 @@ FIELD_TYPES = {"string": (str,), "integer": (int,), "number": (float,int), "bool
                "object": (dict,), "array": (list,)}
 OPS = {"eq": operator.eq, "ne": operator.ne, "gt": operator.gt, "gte": operator.ge,
        "lt": operator.lt, "lte": operator.le, "contains": operator.contains,
-       "startsWith": str.startswith, "endsWith": str.endswith}
+       "notContains": lambda x,y: y not in x, "startsWith": str.startswith, "endsWith": str.endswith}
 
 
 def validate_fields(fields):
@@ -139,6 +142,8 @@ def validate(flow, depth=0, hosted=False, debug_inputs=None):
     for n in nodes:
         i, kind = n["id"], n["type"]
         require(kind in TYPES, f"{i}: 未知节点类型")
+        if kind in NETWORK:
+            network_options(n)
         if "fields" in n:
             require(kind in ("start","end","join","llm"), f"{i}: 此节点不支持字段声明")
             validate_fields(n["fields"])
@@ -269,6 +274,230 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+MAX_RESPONSE = 4 * 1024 * 1024
+PRIVATE_KEY = re.compile(r"authorization|cookie|password|token|secret|api[-_]?key|credential",re.I)
+
+
+def network_options(node, discover=False):
+    url = node.get("url","")
+    require(isinstance(url,str) and re.fullmatch(r"[!-~]+",url) and not any(c in url for c in "\\?#{}"),
+            "请填写固定 HTTP(S) 地址，查询参数请单独填写")
+    parts = urlsplit(url)
+    require(parts.scheme in ("https","http") and parts.hostname and parts.username is None
+            and parts.port != 0, "地址无效或含凭据")
+    timeout = node.get("timeout",30)
+    require(type(timeout) is int and 1<=timeout<=60, "超时应为 1 到 60 秒")
+    require(re.fullmatch(r"[\w.-]{0,64}",node.get("connection","")), "连接名称无效")
+    if discover:
+        require(node["type"]=="mcp","请选择 MCP 节点")
+        return {}
+    def parse(key, default):
+        value = node.get(key, "")
+        if not isinstance(value,str):
+            return value
+        if not value.strip():
+            return default
+        try:
+            return json.loads(value)
+        except ValueError as exc:
+            raise ValueError(f"{key} 需要合法 JSON") from exc
+    if node["type"]=="mcp":
+        require(re.fullmatch(r"[\w.-]{1,128}",node.get("tool","")), "请填写 MCP 工具名")
+        args = parse("arguments","{{data}}")
+        require(isinstance(args,dict) or args=="{{data}}", "MCP 参数需要 JSON 对象")
+        return dict(arguments=args)
+    method = node.get("method","GET")
+    require(method in ("GET","POST","PUT","PATCH","DELETE","HEAD"),"HTTP 方法无效")
+    query, headers = parse("query",{}), parse("headers",{})
+    require(isinstance(query,dict) and isinstance(headers,dict), "查询参数和请求头需要 JSON 对象")
+    require(not any(PRIVATE_KEY.search(k) for k in [*query,*headers]),"凭据请通过命名连接配置")
+    if node.get("connection"):
+        require(all(k.lower() in ("accept","accept-language","x-request-id") for k in headers),
+                "命名连接的请求头仅允许 Accept、Accept-Language 和 X-Request-Id")
+    for k in headers:
+        require(re.fullmatch(r"[a-zA-Z0-9-]+",k) and k.lower() not in
+                {"host","connection","content-length","transfer-encoding","content-type","upgrade",
+                 "origin","x-skillloom","expect","te","trailer"} and not k.lower().startswith("proxy-"),
+                "不允许覆盖该请求头")
+    opts = dict(query=query,headers=headers)
+    if method not in ("GET","HEAD"):
+        opts["body"] = parse("body","{{data}}")
+    else:
+        require(node.get("body","")=="","GET 和 HEAD 不支持请求体")
+    return opts
+
+
+def connection(node, user=None, team=False, discover=False):
+    alias = node.get("connection")
+    if not alias and not team:
+        return {}
+    configs = json.loads(os.environ.get("SKILLLOOM_CONNECTIONS","{}"))
+    cfg = configs.get(alias) if alias else None
+    mcp = node["type"]=="mcp"
+    allowed = cfg.get("tools" if mcp else "methods") if isinstance(cfg,dict) else None
+    operation = node.get("tool") if mcp else node.get("method","GET")
+    if (not isinstance(allowed,list) or not allowed or cfg.get("type")!=node["type"]
+            or cfg.get("url")!=node["url"] or (not discover and operation not in allowed)
+            or (team and (not isinstance(cfg.get("users"),list) or user not in cfg["users"]))):
+        raise PermissionError("连接未配置或无权使用该地址、方法或工具")
+    parts = urlsplit(node["url"])
+    require(parts.scheme=="https" or parts.hostname in ("localhost","127.0.0.1","::1"),
+            "命名连接仅允许 HTTPS 或本机 HTTP")
+    return cfg
+
+
+def bind(value, data):
+    if isinstance(value,dict):
+        return {k:bind(v,data) for k,v in value.items()}
+    if isinstance(value,list):
+        return [bind(v,data) for v in value]
+    if isinstance(value,str):
+        match = re.fullmatch(r"\{\{data(?:\.([^{}]+))?\}\}",value)
+        if match:
+            return lookup(data,match[1] or "$")
+    return value
+
+
+def send_request(url, method, headers, timeout, payload=None):
+    req = Request(url,payload,headers,method=method)
+    try:
+        return build_opener(NoRedirect).open(req,timeout=timeout)
+    except HTTPError as exc:
+        exc.close()
+        raise ValueError(f"HTTP {exc.code}") from None
+    except OSError as exc:
+        raise ValueError("请求失败或超时 · "+type(exc).__name__) from None
+
+
+def read_body(response):
+    data = response.read(MAX_RESPONSE+1)
+    require(len(data)<=MAX_RESPONSE,"响应超过 4 MiB")
+    return data
+
+
+def http_call(node, opts, cfg):
+    url, method = node["url"], node.get("method","GET")
+    if opts["query"]:
+        url += "?"+urlencode(opts["query"],doseq=True)
+    headers = opts["headers"]
+    require(all(isinstance(v,str) and re.fullmatch(r"[ -~]*",v) for v in headers.values()),
+            "请求头值须为单行 ASCII 字符串")
+    if cfg.get("token"):
+        headers["Authorization"] = "Bearer "+cfg["token"]
+    payload = None
+    if "body" in opts:
+        headers["Content-Type"] = "application/json"
+        payload = json.dumps(opts["body"],allow_nan=False).encode()
+    def call():
+        with send_request(url,method,headers,node.get("timeout",30),payload) as response:
+            raw = read_body(response)
+            mime = response.headers.get_content_type()
+            if not raw:
+                body = None
+            elif mime=="application/json" or mime.endswith("+json"):
+                body = json.loads(raw)
+            elif "Content-Type" not in response.headers:
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = raw.decode()
+            else:
+                body = raw.decode(response.headers.get_content_charset() or "utf-8")
+            return dict(status=response.status,body=body)
+    return call
+
+
+class InitializationError(ValueError):
+    """No tool call has been sent. Safe to retry."""
+
+
+def rpc_reply(response, ident):
+    if response.headers.get_content_type()=="text/event-stream":
+        remaining, lines = MAX_RESPONSE, []
+        while True:
+            raw = response.readline(remaining+1)
+            remaining -= len(raw)
+            require(remaining>=0,"MCP 响应超过 4 MiB")
+            require(raw,"MCP 事件流缺少响应")
+            line = raw.rstrip(b"\r\n")
+            if line.startswith(b"data:"):
+                lines.append(line[5:].lstrip())
+            if not line and lines:
+                reply = json.loads(b"\n".join(lines))
+                lines = []
+                if reply.get("id")==ident and "method" not in reply:
+                    break
+    else:
+        reply = json.loads(read_body(response))
+    require(reply.get("jsonrpc")=="2.0" and reply.get("id")==ident,"MCP 响应编号或协议错误")
+    require("error" not in reply,"MCP 请求失败 · "+str(reply.get("error",{}).get("code","")))
+    require(isinstance(reply.get("result"),dict),"MCP 返回结果无效")
+    return reply["result"]
+
+
+def mcp_call(node, cfg, args=None):
+    versions = ("2025-11-25","2025-06-18","2025-03-26")
+    headers = {"Content-Type":"application/json","Accept":"application/json, text/event-stream"}
+    if cfg.get("token"):
+        headers["Authorization"] = "Bearer "+cfg["token"]
+    timeout = node.get("timeout",30)
+    ident = 0
+
+    def rpc(method, params=None):
+        nonlocal ident
+        msg = dict(jsonrpc="2.0",method=method)
+        if params is not None:
+            msg["params"] = params
+        if method!="notifications/initialized":
+            ident += 1
+            msg["id"] = ident
+        payload = json.dumps(msg,allow_nan=False).encode()
+        with send_request(node["url"],"POST",headers,timeout,payload) as response:
+            if "id" not in msg:
+                require(response.status==202,"MCP 初始化通知未被接受")
+                return
+            session = response.headers.get("Mcp-Session-Id")
+            if method=="initialize" and session:
+                require(re.fullmatch(r"[!-~]+",session),"无效 MCP 会话")
+                headers["Mcp-Session-Id"] = session
+            return rpc_reply(response,ident)
+
+    try:
+        try:
+            init = rpc("initialize",dict(protocolVersion=versions[0],capabilities={},
+                                         clientInfo=dict(name="SkillLoom",version="1.0")))
+            require(init.get("protocolVersion") in versions,"MCP 协议版本不兼容")
+            require("tools" in init.get("capabilities",{}),"MCP 服务未声明工具能力")
+            headers["MCP-Protocol-Version"] = init["protocolVersion"]
+            rpc("notifications/initialized")
+        except Exception as exc:
+            raise InitializationError(f"MCP 初始化失败 · {exc}") from exc
+        if args is not None:
+            result = rpc("tools/call",dict(name=node["tool"],arguments=args))
+            require(not result.get("isError"),"MCP 工具执行失败")
+            require("structuredContent" in result or isinstance(result.get("content"),list),"MCP 工具缺少结果")
+            return result.get("structuredContent",result.get("content"))
+        tools, params = [], {}
+        for _ in range(10):
+            batch = rpc("tools/list",params)
+            for tool in batch["tools"]:
+                name = tool["name"]
+                if not cfg or name in cfg["tools"]:
+                    tools.append(dict(name=name,description=tool.get("description",""),
+                                      inputSchema=tool.get("inputSchema",{})))
+            if not batch.get("nextCursor"):
+                return tools
+            params = dict(cursor=batch["nextCursor"])
+        raise ValueError("MCP 工具列表超过 10 页")
+    finally:
+        if "Mcp-Session-Id" in headers:
+            try:
+                send_request(node["url"],"DELETE",headers,min(timeout,3)).close()
+            except (ValueError,OSError):
+                # Session termination is optional and must not replay a completed tool.
+                pass
+
+
 def chat(node, data, config=None, messages=None):
     if config is None:
         prefix = "SKILLLOOM_" + (node["profile"].upper()+"_" if node.get("profile") else "")
@@ -310,6 +539,7 @@ def chat(node, data, config=None, messages=None):
 
 class Context:
     hosted = isolated = False
+    user = None
 
     def __init__(self, flow, profile=None):
         self.limits = limits(flow)
@@ -362,6 +592,18 @@ def model(node, data, ctx, path):
 
 def evaluate(node, data, inputs, ctx, path):
     kind = node["type"]
+    if kind in NETWORK:
+        opts = bind(network_options(node),data)
+        cfg = connection(node,ctx.user,ctx.isolated)
+        if kind=="mcp":
+            require(isinstance(opts["arguments"],dict),"MCP 参数需要 JSON 对象")
+            def call():
+                return mcp_call(node,cfg,opts["arguments"])
+            effect = "write"
+        else:
+            call = http_call(node,opts,cfg)
+            effect = "read" if node.get("method","GET") in ("GET","HEAD") else "write"
+        return ctx.step(path+"/call",effect,lambda: (call(),"out"),dict(tools=1))
     if kind in ("start","end","join"):
         return typed(data,node.get("fields")), "out"
     if "rules" in node:

@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS origins(name PRIMARY KEY, source, mapping);
 CREATE TABLE IF NOT EXISTS proposal_examples(name PRIMARY KEY, samples);
 CREATE TABLE IF NOT EXISTS grants(name, user, rights, PRIMARY KEY(name,user));
 CREATE TABLE IF NOT EXISTS versions(name, version, author, created, flow, PRIMARY KEY(name,version));
+CREATE TABLE IF NOT EXISTS revisions(name, rev, author, created, source, flow, PRIMARY KEY(name,rev));
+CREATE TABLE IF NOT EXISTS release_info(name, version, source, note, PRIMARY KEY(name,version));
+INSERT INTO revisions SELECT name,rev,NULL,NULL,NULL,flow FROM drafts d
+ WHERE NOT EXISTS (SELECT 1 FROM revisions r WHERE r.name=d.name AND r.rev=d.rev);
 CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY, name, actor, version, input, period, due);
 CREATE TABLE IF NOT EXISTS runs(id PRIMARY KEY, name, actor, version, requested, input, key, created,
  status, usage, lease, expires, output, error, UNIQUE(name,actor,key));
@@ -85,6 +89,23 @@ def version(db, name, number):
     return json.loads(one(db, "SELECT flow FROM versions WHERE name=? AND version=?", name, number)["flow"])
 
 
+def snapshot(db, name, ref):
+    if isinstance(ref,str) and re.fullmatch(r"r[1-9]\d*",ref):
+        return json.loads(one(db,"SELECT flow FROM revisions WHERE name=? AND rev=?",name,int(ref[1:]))["flow"])
+    require(type(ref) is int and ref>0, "版本编号无效")
+    return version(db,name,ref)
+
+
+def save_draft(db, name, user, rev, flow, source=None):
+    data = dump(flow)
+    if rev:
+        db.execute("UPDATE drafts SET flow=?,rev=rev+1 WHERE name=?", (data,name))
+    else:
+        db.execute("INSERT INTO drafts VALUES(?,?,1,?)", (name,user,data))
+    db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?)",(name,rev+1,user,time.time(),source,data))
+    return dict(rev=rev+1)
+
+
 class Workspace:
     def __init__(self, path, team=False):
         self.path = Path(path)
@@ -139,6 +160,8 @@ class Workspace:
 
     def check(self, flow, user, db=None):
         for n in flow["nodes"]:
+            if n["type"] in runner.NETWORK:
+                runner.connection(n,user,self.team)
             if n["type"] == "business":
                 require(n["service"] in self.services, "服务未注册")
                 validate, permitted, _, _ = self.services[n["service"]]
@@ -160,7 +183,7 @@ class Workspace:
         runner.validate(flow)
         self.check(flow, user)
         ctx = runner.Context(flow, lambda i: self.profile(user, i))
-        ctx.isolated = self.team
+        ctx.isolated, ctx.user = self.team, user
         return runner.execute(flow, value, ctx)
 
     def debug(self, user, node, value, inputs=None):
@@ -177,7 +200,7 @@ class Workspace:
         runner.validate(flow,debug_inputs=inputs or {})
         self.check(flow, user)
         ctx = runner.Context(flow, lambda i: self.profile(user, i))
-        ctx.isolated = self.team
+        ctx.isolated, ctx.user = self.team, user
         output, port = runner.evaluate(n, value, inputs or {}, ctx, "debug")
         return dict(output=output, port=port, events=ctx.events)
 
@@ -272,7 +295,7 @@ class Workspace:
             require(not db.execute("SELECT 1 FROM drafts WHERE name=?", (name,)).fetchone(),
                     "名称已存在，请使用新名称，原草稿未改变")
             require(len(dump(flow).encode())<3500000,"提案过大")
-            db.execute("INSERT INTO drafts VALUES(?,?,1,?)",(name,user,dump(flow)))
+            save_draft(db,name,user,0,flow)
             if not archive:
                 db.execute("INSERT INTO origins VALUES(?,?,?)",(name,source,dump(result["sourceMap"])))
                 if "examples" in b:
@@ -284,6 +307,11 @@ class Workspace:
             return dict(name=name,rev=1)
 
     def api(self, user, action, b):
+        if action == "mcp-tools":
+            node = b["node"]
+            runner.network_options(node,discover=True)
+            config = runner.connection(node,user,self.team,discover=True)
+            return dict(tools=runner.mcp_call(node,config))
         if action in ("skill-preview","skill-proposal","skill-proposal-check","skill-proposal-save"):
             return self.skill_api(user,action,b)
         if action in ("models","modelSave","modelDelete","modelTest","modelDefault","modelGrant","suggest"):
@@ -313,9 +341,9 @@ class Workspace:
             perms = rights(db, name, user)
             if action == "save" and not db.execute("SELECT 1 FROM drafts WHERE name=?", (name,)).fetchone():
                 require(b["rev"] == 0 and b["flow"]["name"] == name, "请检查草稿名称和版本")
-                db.execute("INSERT INTO drafts VALUES(?,?,1,?)", (name,user,dump(b["flow"])))
-                return dict(rev=1)
+                return save_draft(db,name,user,0,b["flow"])
             needed = {"read":"view", "diff":"view", "publish":"owner", "restore":"edit", "save":"edit",
+                      "rollback":"owner",
                       "grant":"owner","trigger":"run","schedule":"run","unschedule":"run",
                       "history":"history","detail":"history","retry":"run","approve":"owner","resolve":"owner"}
             allow(needed[action] in perms)
@@ -333,26 +361,40 @@ class Workspace:
                 return dict(rev=rev, flow=json.loads(draft["flow"]), rights=sorted(perms),
                             origin=dict(source=origin["source"],sourceMap=json.loads(origin["mapping"]),
                                         examples=json.loads(examples[0]) if examples else []) if origin else None,
-                            versions=rows(db, "SELECT version,author,created FROM versions WHERE name=? ORDER BY version DESC", name),
+                            revisions=rows(db, """SELECT rev,author,created,source FROM revisions
+                                WHERE name=? ORDER BY rev DESC""", name),
+                            versions=rows(db, """SELECT version,author,created,source,coalesce(note,'') AS note
+                                FROM versions LEFT JOIN release_info USING(name,version)
+                                WHERE name=? ORDER BY version DESC""", name),
                             grants=rows(db,"SELECT user,rights FROM grants WHERE name=?",name) if "owner" in perms else [])
-            if action in ("save","restore","publish"):
+            if action in ("publish","rollback"):
+                latest = db.execute("SELECT coalesce(max(version),0) FROM versions WHERE name=?", (name,)).fetchone()[0]
+                require(b.get("latest",latest) == latest, "发布版本已更新，请刷新后重试")
+                note = b.get("note","")
+                require(isinstance(note,str) and len(note)<=300, "发布说明最多 300 字")
+                if action == "rollback":
+                    require(b.get("latest")==latest and type(b["version"]) is int and 0<b["version"]<latest,
+                            "请选择较早的发布版本并核对最新版")
+                    flow, source = version(db,name,b["version"]), "v"+str(b["version"])
+                else:
+                    require(b["rev"] == rev, "草稿已更新，请重新载入后合并")
+                    flow, source = json.loads(draft["flow"]), "r"+str(rev)
+                runner.validate(flow, hosted=True)
+                self.check(flow, user, db)
+                db.execute("INSERT INTO versions VALUES(?,?,?,?,?)", (name,latest+1,user,time.time(),dump(flow)))
+                db.execute("INSERT INTO release_info VALUES(?,?,?,?)",(name,latest+1,source,note.strip()))
+                return dict(version=latest+1)
+            if action in ("save","restore"):
                 require(b["rev"] == rev, "草稿已更新，请重新载入后合并")
-                if action == "publish":
-                    flow = json.loads(draft["flow"])
-                    runner.validate(flow, hosted=True)
-                    self.check(flow, user, db)
-                    number = db.execute("SELECT count(*) FROM versions WHERE name=?", (name,)).fetchone()[0]+1
-                    db.execute("INSERT INTO versions VALUES(?,?,?,?,?)", (name,number,user,time.time(),draft["flow"]))
-                    return dict(version=number)
-                flow = b["flow"] if action == "save" else version(db,name,b["version"])
+                ref = b["version"] if action=="restore" else None
+                flow = b["flow"] if action=="save" else snapshot(db,name,ref)
                 require(flow["name"] == name, "名称不匹配")
-                db.execute("UPDATE drafts SET flow=?,rev=rev+1 WHERE name=?", (dump(flow),name))
-                return dict(rev=rev+1)
+                return save_draft(db,name,user,rev,flow,"v"+str(ref) if type(ref) is int else ref)
             if action == "diff":
                 def lines(f):
                     return json.dumps(f, indent=2, ensure_ascii=False, sort_keys=True).splitlines(True)
-                old = version(db,name,b["version"])
-                newer = version(db,name,b["to"]) if b.get("to") else json.loads(draft["flow"])
+                old = snapshot(db,name,b["version"])
+                newer = snapshot(db,name,b["to"]) if b.get("to") else json.loads(draft["flow"])
                 return dict(diff="".join(difflib.unified_diff(lines(old),lines(newer),"published","target")), flow=old)
             if action == "history":
                 return dict(runs=rows(db, """SELECT id,actor,version,status,created FROM runs
@@ -538,7 +580,8 @@ class Durable(runner.Context):
                 if self.live(db):
                     current = one(db,"SELECT state FROM steps WHERE run=? AND path=?",self.rid,path)
                     if current["state"] == "running":
-                        self.update(db,path,"unknown" if kind in ("write","request") else "failed",
+                        uncertain = kind in ("write","request") and not isinstance(exc,runner.InitializationError)
+                        self.update(db,path,"unknown" if uncertain else "failed",
                                     note=type(exc).__name__)
             raise
 
