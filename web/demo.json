@@ -1,0 +1,29 @@
+{
+  "name": "feedback-digest",
+  "description": "分析中文用户反馈，提取关键词、识别紧急程度并统计字数。输入为 JSON 字符串。",
+  "nodes": [
+    {"id":"start","type":"start","label":"用户反馈","x":0,"y":176},
+    {"id":"fork","type":"parallel","label":"并行分析","x":240,"y":176},
+    {"id":"keywords","type":"python","label":"提取关键词","x":496,"y":0,"code":"words = ['登录', '支付', '订单', '崩溃', '闪退', '退款', '搜索', '更新']\nresult = [w for w in words if w in data]"},
+    {"id":"priority","type":"skill","label":"评估紧急程度","x":496,"y":176,"workflow":{
+      "name":"feedback-priority","description":"判断中文客服反馈是否紧急。",
+      "nodes":[
+        {"id":"start","type":"start","x":0,"y":60},
+        {"id":"score","type":"python","x":270,"y":60,"code":"urgent = ['无法', '崩溃', '闪退', '紧急']\nresult = '高' if any(w in data for w in urgent) else '普通'"},
+        {"id":"end","type":"end","x":540,"y":60}
+      ],
+      "edges":[{"source":"start","target":"score","port":"out"},{"source":"score","target":"end","port":"out"}]
+    }},
+    {"id":"length","type":"python","label":"统计字数","x":496,"y":352,"code":"result = len(data.strip())"},
+    {"id":"end","type":"end","label":"汇总结果","x":752,"y":176}
+  ],
+  "edges":[
+    {"source":"start","target":"fork","port":"out"},
+    {"source":"fork","target":"keywords","port":"out"},
+    {"source":"fork","target":"priority","port":"out"},
+    {"source":"fork","target":"length","port":"out"},
+    {"source":"keywords","target":"end","port":"out"},
+    {"source":"priority","target":"end","port":"out"},
+    {"source":"length","target":"end","port":"out"}
+  ]
+}
