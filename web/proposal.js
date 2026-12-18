@@ -1,0 +1,264 @@
+const $=id=>document.getElementById(id);
+const pretty=x=>JSON.stringify(x,null,2);
+const sample='# 工单分级\n读取工单正文 text。\n若包含「闪退」，标为紧急。\n其余标为普通，返回优先级。';
+const choices=(items,current)=>Object.entries(items).map(([k,v])=>
+  '<option value="'+k+'" '+(k===current?'selected':'')+'>'+v+'</option>').join('');
+
+export function editSchema(node,app,close,message) {
+  const types={string:'字符串',integer:'整数',number:'数字',boolean:'布尔',object:'对象',array:'数组'};
+  $('deskBody').innerHTML='<p class="note">默认值使用 JSON，字符串请加双引号。缺少必填字段会停止执行。</p>'+
+    '<div id="specRows"></div><div class="bar"><button id="addField">＋ 添加字段</button><button id="keepFields" class="primary">应用</button></div>';
+  function add(key='',spec={}) {
+    const row=document.createElement('div');
+    row.className='specRow';
+    row.innerHTML='<input placeholder="字段名"><select>'+choices(types,spec.type)+'</select>'+
+      '<label><input type="checkbox"> 必填</label><input placeholder="默认值 · JSON"><button>移除</button>';
+    row.children[0].value=key;
+    row.querySelector('[type=checkbox]').checked=!!spec.required;
+    row.children[3].value=JSON.stringify(spec.default)??'';
+    row.lastChild.onclick=()=>row.remove();
+    $('specRows').append(row);
+  }
+  Object.entries(node.fields||{}).forEach(([k,v])=>add(k,v));
+  $('addField').onclick=()=>add();
+  $('keepFields').onclick=()=>{
+    try {
+      const fields=Object.create(null);
+      for(const row of $('specRows').children) {
+        const [k,t,check,d]=row.children, key=k.value.trim();
+        if(!key||key in fields) throw Error('字段名不能重复或留空');
+        fields[key]={type:t.value,required:check.firstChild.checked};
+        if(d.value.trim()) fields[key].default=JSON.parse(d.value);
+      }
+      app.mutate(()=>{if(Object.keys(fields).length) node.fields=fields;else delete node.fields;});
+      close();
+    } catch(e){message(e.message,true);}
+  };
+}
+
+export function editRules(n,app,close,message) {
+  const ops={eq:'等于',ne:'不等于',contains:'包含',gt:'大于',gte:'不小于',lt:'小于',lte:'不大于',startsWith:'开头为',endsWith:'结尾为'};
+  const cases=n.type==='condition'?['true']:n.cases;
+  $('deskBody').innerHTML='<p class="note">同组按且或判断，依次匹配各出口，最后走兜底。应用后会替换原表达式。比较值为 JSON。</p>'+
+    '<div id="groups"></div><div class="bar"><button class="primary" id="useRules">应用条件</button></div>';
+  cases.forEach((port,i)=>{
+    const rule=n.rules?.[i]||{mode:'all',tests:[{field:'text',op:'contains',value:'闪退'}]};
+    const group=document.createElement('section');
+    group.innerHTML='<div class="bar"><strong>'+app.escapeHTML(port)+'</strong><select>'+choices({all:'且 · 全部成立',any:'或 · 任意成立'},rule.mode)+
+      '</select><button>＋ 添加条件</button></div>';
+    $('groups').append(group);
+    function add(t={}) {
+      const row=document.createElement('div');
+      row.className='specRow testRow';
+      row.innerHTML='<input placeholder="字段路径"><select>'+choices(ops,t.op)+'</select><input placeholder="比较值"><button>移除</button>';
+      row.children[0].value=t.field||'';
+      row.children[2].value=JSON.stringify(t.value)??'';
+      row.lastChild.onclick=()=>row.remove();
+      group.append(row);
+    }
+    group.querySelector('button').onclick=()=>add();
+    rule.tests.forEach(add);
+  });
+  $('useRules').onclick=()=>{
+    try {
+      const rules=Array.from($('groups').children,g=>({mode:g.querySelector('select').value,
+        tests:Array.from(g.querySelectorAll('.testRow'),row=>({field:row.children[0].value.trim(),
+          op:row.children[1].value,value:JSON.parse(row.children[2].value)}))}));
+      if(!rules.length||rules.some(r=>!r.tests.length||r.tests.some(t=>!t.field))) throw Error('每个出口至少需要一个条件');
+      app.mutate(()=>{n.rules=rules;delete n.expression;});close();
+    } catch(e){message(e.message,true);}
+  };
+}
+
+function diagram(flow,esc) {
+  const nodes=flow.nodes;
+  const coords=nodes.map((n,i)=>({x:Number.isFinite(n.x)?n.x:i*252,y:Number.isFinite(n.y)?n.y:0}));
+  const minX=Math.min(...coords.map(p=>p.x)),minY=Math.min(...coords.map(p=>p.y));
+  const points=new Map(nodes.map((n,i)=>[n.id,{x:12+(coords[i].x-minX)*.75,y:14+(coords[i].y-minY)*.66}]));
+  const width=Math.max(...Array.from(points.values(),p=>p.x))+144;
+  const height=Math.max(...Array.from(points.values(),p=>p.y))+80;
+  let html='<div class="miniGraph"><svg width="'+width+'" height="'+height+'" viewBox="0 0 '+width+' '+height+'">'+
+    '<defs><marker id="pin" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#708e8a"/></marker></defs>';
+  for(const e of flow.edges) {
+    const a=points.get(e.source),b=points.get(e.target);
+    if(!a||!b) continue;
+    const x=a.x+128,y=a.y+27,m=(x+b.x)/2,end=b.y+27;
+    html+='<path d="M'+x+' '+y+' C'+m+' '+y+' '+m+' '+end+' '+(b.x-2)+' '+end+'" fill="none" stroke="#708e8a" stroke-width="1.6" marker-end="url(#pin)"/>';
+    if(e.port!=='out'||e.mapping) html+='<text x="'+m+'" y="'+((y+end)/2-5)+'" text-anchor="middle">'+
+      esc(({true:'是',false:'否',out:'映射'})[e.port]||e.port)+'</text>';
+  }
+  nodes.forEach((n,i)=>{
+    const p=points.get(n.id);
+    html+='<g tabindex="0" role="button" data-index="'+i+'" transform="translate('+p.x+','+p.y+')"><title>'+esc(n.label||n.id)+'</title>'+
+      '<rect width="128" height="54" rx="10"/><text x="12" y="21">'+esc(String(n.label||n.id).slice(0,9))+'</text>'+
+      '<text x="12" y="40" class="kind">'+esc(n.type)+'</text></g>';
+  });
+  return html+'</svg></div>';
+}
+
+export function fromSkill({app,api,profiles,services,esc,body,message,load,textMode}) {
+  body('<div id="conversion"><div class="bar"><h3>从 Skill 生成</h3><span class="spacer"></span>'+
+    '<button class="chip" id="textMode">改用任务描述</button></div><div id="proposalForm">'+
+    '<div class="bar"><label class="outline uploadSkill">选择 SKILL.md 或 ZIP<input type="file" id="skillFile" accept=".md,.zip" hidden></label>'+
+    '<button id="sampleSkill" class="chip">载入工单示例</button><small id="picked"></small></div>'+
+    '<label class="field">Skill 正文<textarea id="skillSource" rows="8" class="code" placeholder="粘贴操作说明，或选择本机文件"></textarea></label>'+
+    '<div class="bar"><select id="strategy" aria-label="提案方式">'+profiles.map(p=>'<option value="'+p.id+'">'+esc(p.label+' · '+p.model)+'</option>').join('')+
+    '<option value="offline">离线 · 工单示例</option><option value="review">导入已编写的提案 JSON</option></select>'+
+    '<label id="sectionOption" hidden><input type="checkbox" id="sections"> 按章节分组 · JSON Schema</label>'+
+    '<button id="sanitize" class="outline">检查发送内容</button></div>'+
+    '<textarea class="code" id="manualPlan" rows="5" hidden placeholder="粘贴包含 flow 和 sourceMap 的 JSON"></textarea>'+
+    (profiles.length?'':'<p class="notice">尚未配置模型。可先体验工单示例，或在顶部「模型设置」中保存兼容接口。</p>')+
+    '<p class="note">系统会遮盖常见凭据，请再次检查发送内容。ZIP 只读取 workflow.json，不调用模型。</p>'+
+    '<div id="safePreview"></div><div class="bar"><button id="generate" class="primary" disabled>生成工作流提案</button>'+
+    '<span class="muted" id="sendHint">先检查正文。生成不会运行节点。</span></div></div><div id="proposalReport"></div></div>');
+  const root=$('conversion');
+  let generation=0, safe=null, result;
+  const display=(id,callback)=>{
+    const b=$(id);
+    b.onclick=async()=>{
+      const ticket=++generation;
+      b.disabled=true;message('处理中…');
+      try {
+        const done=await callback();
+        if(ticket===generation && root.isConnected) {message();if(done) done();}
+      } catch(e){if(ticket===generation&&root.isConnected) message(e.message,true);}
+      finally {b.disabled=false;}
+    };
+  };
+  function invalidate() {
+    generation++;safe=null;$('safePreview').replaceChildren();$('generate').disabled=true;
+    $('sendHint').textContent='先检查正文。生成不会运行节点。';message();
+  }
+  $('textMode').onclick=textMode;
+  $('skillSource').oninput=invalidate;
+  $('strategy').onchange=()=>{
+    invalidate();$('manualPlan').hidden=$('strategy').value!=='review';
+    $('sectionOption').hidden=['offline','review'].includes($('strategy').value);
+  };
+  $('strategy').onchange();
+  $('sections').onchange=invalidate;
+  $('sampleSkill').onclick=()=>{
+    $('skillSource').value=sample;$('strategy').value='offline';$('strategy').onchange();
+    $('picked').textContent='工单分级';$('sanitize').click();
+  };
+  $('skillFile').onchange=async()=>{
+    const file=$('skillFile').files[0];if(!file)return;
+    invalidate();const ticket=generation;
+    $('picked').textContent=file.name;
+    try {
+      if(file.size>4194304) throw Error('文件超过 4 MiB');
+      if(/\.zip$/i.test(file.name)) {
+        const archive=await app.post('skill-unpack',file);
+        app.checkImport(archive.flow);
+        archive.flow.name=archive.flow.name.slice(0,56).replace(/-+$/,'')+'-copy';
+        const p=await api('skill-proposal',archive);
+        if(root.isConnected&&generation===ticket) show(p);
+      } else {
+        const text=await file.text();
+        if(root.isConnected&&generation===ticket) {$('skillSource').value=text;$('sanitize').click();}
+      }
+    } catch(e){if(root.isConnected&&generation===ticket) message(e.message,true);}
+  };
+  display('sanitize',async()=>{
+    const {source}=await api('skill-preview',{source:$('skillSource').value});
+    return ()=>{
+      safe=source;
+      $('safePreview').innerHTML='<details open><summary>已检查 · '+source.length+' 字符</summary><pre>'+
+        esc(source.split('\n').map((s,i)=>i+1+' | '+s).join('\n'))+'</pre></details>';
+      $('generate').disabled=false;
+      $('sendHint').textContent=['offline','review'].includes($('strategy').value)?'本地处理，不发送给模型':
+        $('sections').checked?'生成时仅发送标题或段落首行，后续运行将按顺序发送正文给模型':'仅发送上方内容给所选模型，可能计费';
+    };
+  });
+  display('generate',async()=>{
+    if(safe===null) throw Error('请重新检查正文');
+    const id=$('strategy').value,mode=['review','offline'].includes(id)?id:$('sections').checked?'sections':'model';
+    const p=await api('skill-proposal',{mode,id,source:safe,candidate:mode==='review'?JSON.parse($('manualPlan').value):undefined});
+    return ()=>show(p);
+  });
+  function show(p) {
+    result=p;
+    const f=p.flow;
+    $('proposalForm').hidden=true;
+    const report=$('proposalReport');
+    report.innerHTML='<div class="bar"><button id="backSource" class="chip">← 返回正文</button><strong>'+f.nodes.length+
+      ' 个节点 · '+f.edges.length+' 条连线</strong><span class="spacer"></span><b>尚未执行</b></div>'+
+      '<div class="compare"><section><h3>'+(p.archive?'原始工作流':'SKILL.md · 对照原文')+'</h3><div id="sourcePane">'+
+      (p.archive?'仅还原归档中的 JSON。请审阅全部节点、脚本和嵌套依赖。':p.source.split('\n').map((s,i)=>
+        '<div data-line="'+(i+1)+'"><small>'+(i+1)+'</small><span>'+esc(s||' ')+'</span></div>').join(''))+
+      '</div></section><section><h3>画布预览</h3>'+diagram(f,esc)+'<div id="nodeInfo"></div></section></div>'+
+      (p.issues.length?'<div class="error" id="issues">'+p.issues.map((issue,i)=>'<button data-problem="'+i+'">'+
+        esc([issue.node,issue.line?'L'+issue.line:'',issue.message].filter(Boolean).join(' · '))+'</button>').join('')+'</div>':
+        '<div class="success">结构和依赖检查通过。请核对每个节点、分支与原文。</div>')+
+      '<details id="advanced"><summary>'+(p.archive?'查看归档 JSON':'编辑节点、连线和原文行号 · JSON')+'</summary>'+
+      '<textarea rows="12" spellcheck="false" class="code" id="planJson" '+(p.archive?'readonly':'')+'></textarea></details>'+
+      '<div class="bar"><input id="draftName" aria-label="新草稿名称" placeholder="新草稿名称"><button id="recheck" class="outline">重新校验</button>'+
+      '<button id="saveAs" class="primary">确认另存草稿</button></div>'+
+      '<small>另存不会修改原画布或发布。脱敏原文与行号仅保存在工作区，不随 ZIP 导出。</small>';
+    const json=$('planJson');
+    json.value=pretty({flow:f,sourceMap:p.sourceMap});
+    $('draftName').value=f.name||'';
+    $('saveAs').disabled=!!p.issues.length;
+    const dirty=()=>{generation++;$('saveAs').disabled=true;message('内容已修改，请重新校验');};
+    json.oninput=dirty;
+    $('draftName').oninput=()=>{generation++;};
+    $('backSource').onclick=()=>{generation++;report.replaceChildren();$('proposalForm').hidden=false;message();};
+    function highlight(lines) {
+      const source=$('sourcePane');
+      source.querySelectorAll('[data-line]').forEach(row=>row.classList.toggle('mark',lines.includes(+row.dataset.line)));
+      const first=source.querySelector('.mark');
+      if(first) source.scrollTop=Math.max(0,first.offsetTop-42);
+    }
+    function select(i) {
+      const n=f.nodes[i];
+      report.querySelectorAll('[data-index]').forEach(g=>g.classList.toggle('chosen',+g.dataset.index===i));
+      const lines=p.sourceMap[n.id];
+      highlight(Array.isArray(lines)?lines:[]);
+      $('nodeInfo').innerHTML='<div class="bar"><strong>'+esc(n.label||n.id)+'</strong><small>'+esc(n.id)+' · '+esc(n.type)+'</small></div>'+
+        '<pre>'+esc(pretty(n))+'</pre>'+
+        (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">请选择</option>'+
+        services.map(s=>'<option '+(s===n.service?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label>':'');
+      if($('binding')) $('binding').onchange=()=>{
+        try {
+          const x=JSON.parse(json.value);
+          x.flow.nodes.find(row=>row.id===n.id).service=$('binding').value;
+          json.value=pretty(x);dirty();
+        } catch(e){message(e.message,true);}
+      };
+    }
+    report.querySelectorAll('[data-index]').forEach(g=>{
+      g.onclick=()=>select(+g.dataset.index);
+      g.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')g.onclick();};
+    });
+    report.querySelectorAll('[data-problem]').forEach(b=>b.onclick=()=>{
+      const issue=p.issues[+b.dataset.problem], index=f.nodes.findIndex(n=>n.id===issue.node);
+      if(index>=0) select(index);
+      if(issue.line) highlight([issue.line]);
+    });
+    select(0);
+    function request(){
+      const x=JSON.parse(json.value);
+      x.flow.name=$('draftName').value.trim();
+      return {flow:x.flow,sourceMap:x.sourceMap,dependencies:result.dependencies,archive:result.archive,source:result.source};
+    }
+    display('recheck',async()=>{
+      const checked=await api('skill-proposal-check',request());
+      return ()=>show(checked);
+    });
+    display('saveAs',async()=>{
+      const checked=request();
+      app.checkImport(checked.flow);
+      if(checked.flow.name===app.project().flow.name) throw Error('请使用不同于当前画布的新名称');
+      const d=await api('skill-proposal-save',checked);
+      return ()=>{
+        report.innerHTML='<div class="success">已另存 '+esc(d.name)+' · r1。原画布保持不变。</div>'+
+          '<button id="openSaved" class="primary">打开新草稿</button>';
+        display('openSaved',async()=>{
+          const r=await api('read',{name:d.name});
+          return ()=>load(r.flow,r.rev,r.origin);
+        });
+      };
+    });
+    $('desk').scrollTop=0;
+  }
+}

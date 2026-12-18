@@ -22,6 +22,7 @@ BUSY = threading.Lock()
 LIMIT = 4 * 1024 * 1024
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
          "/workspace.js": ("workspace.js", "text/javascript"),
+         "/proposal.js": ("proposal.js", "text/javascript"),
          "/style.css": ("style.css", "text/css"), "/demo.json": ("demo.json", "application/json")}
 
 
@@ -131,6 +132,9 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(size)
             if self.path == "/unpack":
                 return self.send(200, encode(unpack(raw)))
+            if self.path == "/skill-unpack" and store:
+                flow = unpack(raw)
+                return self.send(200, encode(dict(flow=flow,archive=store.archive_proof(user,flow))))
             body = json.loads(raw)
             if self.path.startswith("/api/") and store:
                 return self.send(200, encode(store.api(user,self.path[5:],body)))

@@ -1,0 +1,202 @@
+import json
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import runner
+import studio
+from workspace import Workspace
+
+
+TICKET = """# 工单分级
+读取工单正文 text。
+若包含「闪退」，标为紧急。
+其余标为普通，返回优先级。"""
+
+
+class ProposalTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Workspace(Path(tmp.name)/"test.sqlite")
+        self.profile = self.api("modelSave",label="Local",base="http://127.0.0.1:9999/v1",model="test")["id"]
+
+    def api(self, action, **b):
+        return self.db.api("alice",action,b)
+
+    def proposal(self):
+        return self.api("skill-proposal",source=TICKET,mode="offline")
+
+    def test_both_routes_and_missing_field(self):
+        with patch.object(runner,"chat",side_effect=AssertionError), patch.object(runner,"script",side_effect=AssertionError):
+            p = self.proposal()
+        self.assertEqual(p["issues"],[])
+        flow = p["flow"]
+        self.assertEqual((len(flow["nodes"]),len(flow["edges"])),(5,5))
+        self.assertEqual(set(p["sourceMap"]),{n["id"] for n in flow["nodes"]})
+        for text, priority in (("登录闪退","high"),("修改头像","normal")):
+            r = runner.execute(flow,{"text":text})
+            self.assertEqual(r["output"],{"priority":priority})
+            self.assertEqual(sum(t["status"]=="skipped" for t in r["trace"]),1)
+        for value in ({},{"text":None},{"text":1},"text"):
+            with self.assertRaisesRegex(ValueError,"text"):
+                runner.execute(flow,value)
+
+    def test_scrub_before_chat_and_recheck_permission(self):
+        p = self.proposal()
+        source = TICKET+'\nAuthorization: Bearer private-abc\napi_key="private-xyz"\nCookie: session=private-cookie'
+        safe = self.api("skill-preview",source=source)["source"]
+        self.assertNotIn("private-",safe)
+        with patch.object(runner,"chat",return_value=json.dumps(p)) as chat:
+            out = self.api("skill-proposal",source=source,id=self.profile)
+            self.assertNotIn("private-",str(chat.call_args))
+            self.assertFalse(out["issues"])
+        with self.assertRaises(PermissionError):
+            self.db.api("bob","skill-proposal",dict(source=source,id=self.profile))
+
+    def test_prefixed_env_vars_and_private_blocks(self):
+        text = "OPENAI_API_KEY=test-value\nexport PROJECT_ACCESS_TOKEN=test-value\n-----BEGIN PRIVATE KEY-----\ntest-value\n-----END PRIVATE KEY-----\nvisible"
+        safe = self.api("skill-preview",source=text)["source"]
+        self.assertNotIn("test-value",safe)
+        self.assertEqual(safe.splitlines()[5],"visible")
+
+    def test_cycle_and_unapproved_script_are_blocked(self):
+        p=self.proposal()
+        p["flow"]["nodes"][2]["code"]="result = open('invented').read()"
+        with self.assertRaisesRegex(ValueError,"脚本"):
+            self.api("skill-proposal-save",**p)
+        p=self.proposal()
+        p["flow"]["edges"][3]["target"]="check"
+        self.assertIn("环路",str(self.api("skill-proposal-check",**p)["issues"]))
+
+    def test_empty_or_undeclared_upstream_stops_before_execution(self):
+        p=self.proposal()
+        cond=p["flow"]["nodes"][1]
+        cond["rules"][0]["tests"][0]["field"]="missing"
+        self.assertIn("missing",str(self.api("skill-proposal-check",**p)["issues"]))
+
+    def test_zip_only_restores_original_graph_and_checks_again(self):
+        flow=self.proposal()["flow"]
+        flow["name"]="copy"
+        token=self.db.archive_proof("alice",flow)
+        with patch.object(runner,"chat",side_effect=AssertionError):
+            plan=self.api("skill-proposal",archive=token,flow=flow)
+            self.assertEqual(plan["flow"],flow)
+            plan["flow"]["nodes"][2]["code"]="result = 9"
+            with self.assertRaisesRegex(ValueError,"ZIP"):
+                self.api("skill-proposal-save",**plan)
+
+    def test_mapping_default_before_missing_field_failure(self):
+        flow=self.proposal()["flow"]
+        flow["edges"][0].update(mapping={"text":"extra"},fields={"text":dict(type="string",default="闪退")})
+        self.assertEqual(runner.execute(flow,{"text":"abc"})["output"],{"priority":"high"})
+
+    def test_model_skill_and_parallel_preview_do_not_execute(self):
+        f={"name":"parallel-skills","description":"two tasks",
+           "nodes":[dict(type=t,id=t) for t in ("start","parallel","llm","skill","join","end")],
+           "edges":[dict(source=a,target=b,port="out") for a,b in
+                    [("start","parallel"),("parallel","llm"),("parallel","skill"),("skill","join"),("llm","join"),("join","end")]]}
+        f["nodes"][2]["prompt"]="Read {{data}}"
+        f["nodes"][3]["instructions"]="Summarize"
+        reply=dict(flow=f,sourceMap={n["id"]:[1] for n in f["nodes"]})
+        with patch.object(runner,"chat",return_value=json.dumps(reply)) as chat:
+            p=self.api("skill-proposal",id=self.profile,source="Read and summarize in parallel")
+            self.assertFalse(p["issues"])
+            self.api("skill-proposal-save",**p)
+            self.assertEqual(chat.call_count,1)
+
+    def test_create_only_save_and_revalidate(self):
+        p = self.proposal()
+        p["examples"]=[dict(input={"text":"test-value"},expected={"priority":"normal"})]
+        def save(_):
+            try:
+                return self.api("skill-proposal-save",**p)["rev"]
+            except ValueError as exc:
+                self.assertIn("已存在",str(exc))
+                return 0
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(pool.map(save,range(2))),1)
+        d = self.api("read",name=p["flow"]["name"])
+        self.assertEqual(d["flow"],p["flow"])
+        self.assertFalse(d["versions"])
+        self.assertEqual(d["origin"]["source"],TICKET)
+        self.assertEqual(d["origin"]["examples"],p["examples"])
+        self.assertNotIn("test-value",json.dumps(d["flow"]))
+        p["flow"]["name"]="other"
+        p["flow"]["edges"][0]["target"]="dangling"
+        p["issues"]=[]
+        with self.assertRaises(ValueError):
+            self.api("skill-proposal-save",**p)
+        self.assertEqual(len(self.api("list")["flows"]),1)
+
+    def test_dependency_binding_and_revoke(self):
+        p = self.proposal()
+        p["source"] += "\n执行 scripts/rank.py"
+        check = self.api("skill-proposal-check",**p)
+        self.assertIn("scripts/rank.py",str(check["issues"]))
+        allowed = ["alice"]
+        self.db.register("rank",lambda c:None,lambda u:u in allowed,lambda *a:self.fail("called service"))
+        n = p["flow"]["nodes"][2]
+        n.clear()
+        n.update(id="high",type="business",reference="scripts/rank.py",service="rank")
+        p["sourceMap"]["high"]=[5]
+        self.assertFalse(self.api("skill-proposal-check",**p)["issues"])
+        allowed.clear()
+        with self.assertRaisesRegex(ValueError,"权限"):
+            self.api("skill-proposal-save",**p)
+
+    def test_placeholder_paths_are_not_dependencies(self):
+        p=self.proposal()
+        p["source"]+="\n# Node.js\nnpm test path/to/test.test.ts\nexample exact/path/to/file.py"
+        self.assertFalse(self.api("skill-proposal-check",**p)["issues"])
+
+    def test_dependency_without_extension(self):
+        p=self.proposal()
+        p["source"]+="\nbash scripts/task-start PLAN_FILE N\npython3 scripts/check.py"
+        deps=self.api("skill-proposal-check",**p)["dependencies"]
+        self.assertEqual({d["reference"] for d in deps},{"scripts/task-start","scripts/check.py"})
+
+    def test_bad_source_map_never_enters_draft(self):
+        p=self.proposal()
+        p["sourceMap"]["check"]=0
+        p["source"]+="\nscripts/task.py"
+        self.assertTrue(self.api("skill-proposal-check",**p)["issues"])
+
+    def test_wrong_mapping_rejected_before_apply(self):
+        p=self.proposal()
+        p["flow"]["edges"][0]["mapping"]={"text":"notDeclared"}
+        self.assertIn("notDeclared",str(self.api("skill-proposal-check",**p)["issues"]))
+
+    def test_model_output_invalid_or_timed_out(self):
+        for reply in ("not JSON", "{}", '{"flow":{"nodes":"bad"}}'):
+            with patch.object(runner,"chat",return_value=reply), self.assertRaises(ValueError):
+                self.api("skill-proposal",source=TICKET,id=self.profile)
+        with patch.object(runner,"chat",side_effect=TimeoutError), self.assertRaisesRegex(ValueError,"超时"):
+            self.api("skill-proposal",source=TICKET,id=self.profile)
+        self.assertFalse(self.api("list")["flows"])
+
+    def test_constrained_sections_preserve_full_text_and_block_missing(self):
+        source="# Analyze\n## Get data\nRead input.\n## Verify\nCheck validity.\n## Send\nUse scripts/report"
+        with patch.object(runner,"chat",return_value='{"part2":false,"part3":true}') as chat:
+            p=self.api("skill-proposal",source=source,id=self.profile,mode="sections")
+        self.assertEqual(chat.call_args.args[0]["responseFormat"]["type"],"json_schema")
+        self.assertEqual([n["type"] for n in p["flow"]["nodes"]],["start","skill","skill","end"])
+        self.assertEqual("\n".join(n["instructions"] for n in p["flow"]["nodes"][1:-1]),source)
+        self.assertIn("scripts/report",str(p["issues"]))
+
+    def test_visual_branch_order_default_and_types(self):
+        from test_skillloom import graph, start, end
+        field = dict(field="x",op="gt",value=1)
+        other = dict(field="x",op="lt",value=4)
+        b = dict(cases=["first","second"],rules=[dict(mode="all",tests=[field,other]),
+                                                  dict(mode="any",tests=[field])])
+        names = ["first","second","default"]
+        f = graph([start,("b","branch",b),*[(n,"python",dict(code=f"result = '{n}'")) for n in names],end],
+                  [("start","b"),*[("b",n,n) for n in names],*[(n,"end") for n in names]])
+        f["nodes"][0]["fields"]={"x":dict(type="integer",default=2)}
+        for v,want in (({},"first"),({"x":5},"second"),({"x":0},"default")):
+            self.assertEqual(runner.execute(f,v)["output"],want)
+        with self.assertRaisesRegex(ValueError,"x"):
+            runner.execute(f,{"x":True})

@@ -29,6 +29,7 @@ const icon = (name, size=17) => '<svg aria-hidden="true" width="'+size+'" height
 paths.play = paths.start;
 paths.box = paths.skill;
 paths.workflow = paths.parallel;
+paths.join = 'M3 4h4q3 0 3 4t3 4h8M3 20h4q3 0 3-4t3-4m4-4 4 4-4 4';
 paths.iterate = 'M3 11a9 9 0 1 1 2 7M3 4v7h7';
 paths.wait = 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2';
 paths.approval = 'M5 3h14v18H5zM8 12l3 3 5-6';
@@ -44,6 +45,7 @@ const types = {
   condition:['判断','If / Else','#cb5292','#fbe7f3','条件判断'],
   branch:['分支','Switch','#257f9d','#dff4f8','按值选择路径'],
   parallel:['并行','Parallel','#6459d6','#eeebff','并行执行'],
+  join:['汇合','Join','#3169aa','#e7f2ff','等待选中分支'],
   iterate:['有界迭代','Loop','#2479aa','#e6f5ff','满足条件后停止'],
   approval:['人工审批','Review','#ac602b','#fff2da','等待所有者审批'],
   wait:['定时等待','Wait','#8861a8','#f4ebfd','到期继续'],
@@ -119,7 +121,7 @@ function newProject(project) {
 function palette() {
   $('types').replaceChildren();
   const query=$('search').value.trim().toLowerCase();
-  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill']],['流程控制',['condition','branch','parallel','iterate']],['工作区专用',['approval','wait','business']]]) {
+  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill']],['流程控制',['condition','branch','parallel','join','iterate']],['工作区专用',['approval','wait','business']]]) {
     const matches=list.filter(t=>[t,...types[t]].join(' ').toLowerCase().includes(query));
     if(!matches.length) continue;
     $('types').insertAdjacentHTML('beforeend','<div class="group">'+title+'</div>');
@@ -266,6 +268,11 @@ function inspector(n) {
     escapeHTML(n.id)+'</div></div><button id="delete" class="danger" title="删除节点">'+icon('trash')+'</button></div>'+
     field('节点名称','label',n.label||types[n.type][0]);
   if(n.type==='start') {
+    if(desk.origin?.name===flow.name && desk.origin.examples?.length) {
+      html+='<label class="field">初始测试用例 · 预期结果<select id="testExample"><option value="">选择输入</option>'+
+        desk.origin.examples.map((s,i)=>'<option value="'+i+'" '+(pretty(s.input)===input?'selected':'')+'>'+
+          (i+1)+' · '+escapeHTML(JSON.stringify(s.expected))+'</option>').join('')+'</select></label>';
+    }
     html+=field('测试输入 · JSON','input',input,5,true)+note('支持字符串、数组和对象。测试输入不会打包进 Skill。')+
       '<div class="separator"></div><h2>Skill 信息</h2>'+field('名称','name',flow.name)+
       field('用途与触发场景','description',flow.description,4)+
@@ -278,7 +285,7 @@ function inspector(n) {
   } else if(n.type==='llm') {
     html+=modelFields(n)+field('提示词','prompt',n.prompt,5)+note('使用 {{data}} 引用输入。绑定的可执行技能将由模型按需调用。')+
       (n.tools||[]).map((t,i)=>'<details><summary>'+escapeHTML(t.name)+'</summary><pre>'+escapeHTML(pretty(t))+'</pre><button data-unbind="'+i+'">移除</button></details>').join('')+
-      '<button class="outline" id="bind">绑定可执行 Skill</button>';
+      '<button class="outline" id="bind">绑定可执行 Skill</button>'+note('定义输出字段后，模型必须返回匹配的 JSON 对象。');
   } else if(n.type==='skill') {
     html+='<div class="separator"></div><h3>'+escapeHTML(n.workflow?.name || '复用 Skill')+'</h3>'+
       note(escapeHTML(n.workflow?.description || '选择 SkillLoom ZIP、工作流 JSON 或纯指令 SKILL.md。'))+
@@ -293,15 +300,21 @@ function inspector(n) {
   else if(n.type==='business') html+=field('服务 ID','service',n.service)+note('可用服务 · '+escapeHTML(desk.services.join('、')))+
     '<button class="outline" id="serviceConfig">配置服务参数</button><pre>'+escapeHTML(pretty(n.config))+'</pre>';
   else if(n.type==='condition'||n.type==='branch') {
-    html+=field('Python 表达式','expression',n.expression,4,true);
-    if(n.type==='branch') html+=field('分支值 · 英文逗号分隔','cases',n.cases.join(', '))+
-      note('表达式结果按字符串匹配，未匹配时走 default。修改分支值后请检查连线。');
-    else html+=note('表达式为真时走 true，否则走 false。两条路径均传递原始输入。');
+    if(n.type==='branch') html+=field('分支值 · 英文逗号分隔','cases',n.cases.join(', '));
+    if(!n.rules) html+=field('Python 表达式','expression',n.expression,4,true);
+    html+=note(n.type==='branch'?'按顺序首条命中，未匹配时走 default。':'条件成立走 true，否则走 false。')+
+      '<button class="outline" id="rules">可视化条件</button>'+(n.rules?'<pre>'+escapeHTML(pretty(n.rules))+'</pre>':'');
   } else {
     html+=note(n.type==='parallel'?'从右侧同一个圆点连接至少两个任务。各任务并发执行，后续汇合节点会等待所有选中路径完成。':
       '返回上游结果。若多路同时到达，按上游节点 ID 汇总为 JSON 对象。');
   }
   const sources=flow.edges.filter(e=>e.target===n.id).map(e=>e.source);
+  if(['start','end','llm','join'].includes(n.type)) html+='<div class="separator"></div><button class="outline" id="schema">字段类型与必填项</button>'+
+    (n.fields?'<pre>'+escapeHTML(pretty(n.fields))+'</pre>':'');
+  if(n.type==='join') html+='<h3>参与分支与输出</h3><pre>'+escapeHTML(pretty(flow.edges.filter(e=>e.target===n.id).map(e=>({from:e.source,fields:e.mapping||'$'}))))+'</pre>';
+  const src=desk.origin;
+  if(src?.name===flow.name && src.sourceMap[n.id]) html+='<h3>SKILL.md · 初始来源</h3><pre>'+
+    escapeHTML(src.sourceMap[n.id].map(k=>k+'  '+src.source.split('\n')[k-1]).join('\n'))+'</pre>';
   if(sources.length) html+='<h3>上游 ID</h3><code>'+escapeHTML(sources.join(', '))+'</code>';
   if(!['approval','wait','business'].includes(n.type)) html+='<div class="separator"></div><button class="outline" id="debug">单节点调试</button>';
   const record=run?.trace.find(t=>t.id===n.id);
@@ -335,6 +348,10 @@ function render() {
   $('edit').classList.toggle('active',!logs);
   $('details').innerHTML=logs?info():inspector(node(selected));
   if($('delete')) $('delete').onclick=()=>remove(selected);
+  if($('testExample')) $('testExample').onchange=e=>{
+    if(e.target.value==='') return;
+    checkpoint();input=pretty(desk.origin.examples[+e.target.value].input);changed();
+  };
   if($('attach')) $('attach').onclick=()=>openFile(selected);
   if($('bind')) $('bind').onclick=()=>openFile(selected,true);
   if($('debug')) $('debug').onclick=()=>desk.debug(node(selected),input);
@@ -343,6 +360,8 @@ function render() {
     checkpoint();applyProfile(node(selected),profiles.find(p=>p.id===e.target.value));changed();
   };
   if($('serviceConfig')) $('serviceConfig').onclick=()=>desk.config(node(selected));
+  if($('rules')) $('rules').onclick=()=>desk.rules(node(selected));
+  if($('schema')) $('schema').onclick=()=>desk.schema(node(selected));
   document.querySelectorAll('[data-unbind]').forEach(b=>b.onclick=()=>{
     checkpoint();node(selected).tools.splice(Number(b.dataset.unbind),1);changed();
   });
@@ -352,7 +371,7 @@ $('details').addEventListener('input',e=>{
   if(!key) return;
   if(!e.target.dataset.changed) {checkpoint();e.target.dataset.changed='1';}
   const n=node(selected), v=e.target.value;
-  if(key==='input') input=v;
+  if(key==='input') {input=v;if($('testExample')) $('testExample').value='';}
   else if(key==='name'||key==='description') flow[key]=v;
   else if(key.startsWith('budget-')) (flow.budget??={})[key.slice(7)]=Number(v);
   else if(['maxTokens','temperature','seconds','rounds'].includes(key)) {

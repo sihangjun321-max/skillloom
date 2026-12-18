@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" font-family="'Microsoft YaHei','微软雅黑','PingFang SC',sans-serif">
+  <title>SkillLoom ｜ 十个本地 Skill 的工作流转换与导出验证</title>
+  <desc>分别记录原文自动生成、审阅后按规则编排、独立运行的结果。每个样本验证一段决策逻辑，不执行外部任务。</desc>
+  <style>
+    text{fill:#183449;font-size:14px}
+    .heading{font-size:27px;font-weight:bold}
+    .over{letter-spacing:2px;font-weight:bold;font-size:12px;fill:#0b689a}
+    .small{fill:#496676;font-size:13px}
+    .mono text,.mono{font-family:Menlo,Consolas,monospace;font-size:13px}
+    .title{font-size:16px;font-weight:bold}
+    .white text{fill:white;font-weight:bold}
+    .pass{fill:#00695c;font-weight:bold}
+    .warn{fill:#ad460a;font-weight:bold}
+  </style>
+  <rect width="1280" height="720" fill="white"/>
+  <text x="34" y="30" class="over">SKILLLOOM   /   QA</text>
+  <text x="1246" y="30" text-anchor="end" class="small">2026-12-18　·　macOS　/　Python 3.11</text>
+  <text x="640" y="53" text-anchor="middle" class="heading">从 Skill 到工作流，再到独立运行</text>
+  <text x="640" y="78" text-anchor="middle" class="small">抽取 10 份本机 SKILL.md 的关键决策。只验证给定数据下的判断和建议，不操作代码仓库或外部系统。</text>
+  <rect x="34" y="96" width="390" height="64" rx="8" fill="#fff4e6"/>
+  <text x="52" y="122" class="warn">01　原文直出　0 / 10</text>
+  <text x="52" y="145" class="small">本机 135M 模型未生成可解析的完整 JSON。</text>
+  <rect x="445" y="96" width="390" height="64" rx="8" fill="#eef6ff"/>
+  <text x="463" y="122" class="title">02　按章节生成　8 / 10 通过结构校验</text>
+  <text x="463" y="145" class="small">10 份均可解析，02 和 08 的文件依赖需要核实。</text>
+  <rect x="856" y="96" width="390" height="64" rx="8" fill="#e4f5ee"/>
+  <text x="874" y="122" class="title">03　按原文校正编排　10 / 10 独立运行</text>
+  <text x="874" y="145" class="small">44 组编辑器与 CLI 输出一致，10 组缺项均被拦截。</text>
+  <rect x="34" y="179" width="1212" height="34" fill="#14394e" rx="4"/>
+  <g class="white">
+    <text x="48" y="201">序号</text><text x="103" y="201">来源 Skill</text><text x="394" y="201">原文行</text>
+    <text x="493" y="201">判断与测试边界</text><text x="898" y="201">节点 / 连线</text>
+    <text x="1026" y="201">有效 / 缺项</text><text x="1150" y="201">复测</text>
+  </g>
+  <path fill="#f1f6fa" d="M34 245h1212v32H34z M34 309h1212v32H34z M34 373h1212v32H34z M34 437h1212v32H34z M34 501h1212v32H34z"/>
+  <g class="mono">
+    <text x="50" y="234">01</text><text x="103" y="234">verification-before-completion</text><text x="394" y="234">27–33</text>
+    <text x="50" y="266">02</text><text x="103" y="266">writing-plans</text><text x="394" y="266">19–21</text>
+    <text x="50" y="298">03</text><text x="103" y="298">requesting-code-review</text><text x="394" y="298">43–47</text>
+    <text x="50" y="330">04</text><text x="103" y="330">receiving-code-review</text><text x="394" y="330">19–46</text>
+    <text x="50" y="362">05</text><text x="103" y="362">test-driven-development</text><text x="394" y="362">113–130</text>
+    <text x="50" y="394">06</text><text x="103" y="394">using-git-worktrees</text><text x="394" y="394">16–49</text>
+    <text x="50" y="426">07</text><text x="103" y="426">systematic-debugging</text><text x="394" y="426">185–210</text>
+    <text x="50" y="458">08</text><text x="103" y="458">executing-plans</text><text x="394" y="458">200–219</text>
+    <text x="50" y="490">09</text><text x="103" y="490">brainstorming</text><text x="394" y="490">30–46</text>
+    <text x="50" y="522">10</text><text x="103" y="522">finishing-a-development-branch</text><text x="394" y="522">29–112</text>
+  </g>
+  <g>
+    <text x="493" y="234">本轮有新证据且无失败，才允许确认</text>
+    <text x="493" y="266">嵌套字段判定单系统和多系统计划</text>
+    <text x="493" y="298">三级评审意见与未知级别兜底</text>
+    <text x="493" y="330">优先澄清，再判断验证结果和技术合理性</text>
+    <text x="493" y="362">并行取值，区分测试错误与预期失败</text>
+    <text x="493" y="394">已有隔离、子模块和用户授权的组合判断</text>
+    <text x="493" y="426">同时核对回归与修复次数，覆盖第 2、3 次</text>
+    <text x="493" y="458">区分实测相符、代码错误、规格和接口冲突</text>
+    <text x="493" y="490">小改动、方案选择、设计文档与审批顺序</text>
+    <text x="493" y="522">分支收尾的八条路径，含游离分支和本地文件</text>
+  </g>
+  <g text-anchor="middle" class="mono">
+    <text x="938" y="234">5 / 5</text><text x="1066" y="234">3 / 1</text>
+    <text x="938" y="266">5 / 5</text><text x="1066" y="266">2 / 1</text>
+    <text x="938" y="298">7 / 9</text><text x="1066" y="298">4 / 1</text>
+    <text x="938" y="330">7 / 9</text><text x="1066" y="330">4 / 1</text>
+    <text x="938" y="362">12 / 16</text><text x="1066" y="362">4 / 1</text>
+    <text x="938" y="394">12 / 16</text><text x="1066" y="394">4 / 1</text>
+    <text x="938" y="426">12 / 16</text><text x="1066" y="426">4 / 1</text>
+    <text x="938" y="458">13 / 18</text><text x="1066" y="458">5 / 1</text>
+    <text x="938" y="490">15 / 22</text><text x="1066" y="490">6 / 1</text>
+    <text x="938" y="522">18 / 28</text><text x="1066" y="522">8 / 1</text>
+  </g>
+  <text class="pass" x="1150" y="234">通过<tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan><tspan x="1150" dy="32">通过</tspan></text>
+  <line x1="34" y1="541" x2="1246" y2="541" stroke="#b9cdd9"/>
+  <text x="34" y="566" class="title">首轮发现与修复记录</text>
+  <text x="34" y="590" class="warn">模型输出</text><text x="151" y="590">自由生成无法解析。新增 JSON Schema 约束的分段模式，仅组织顺序指令。上表是另行审阅编写的决策图，未把模型分段当作分支验证。</text>
+  <text x="34" y="612" class="warn">误报依赖</text><text x="151" y="612">首轮 01–04 通过，05 在 path/to/test.test.ts 停止。排除明确的模板占位和 Node.js 技术名称，保留实际命令检查。</text>
+  <text x="34" y="634" class="warn">漏报依赖</text><text x="151" y="634">08 的 bash scripts/task-start 没有扩展名。补充命令路径识别，全文复测拦截 4 条未绑定脚本，决策子流程不执行这些脚本。</text>
+  <text x="34" y="656" class="warn">输入与隐私</text><text x="151" y="656">修正缺失路径未使用默认值、未声明字段未提示，以及带前缀的 API_KEY 和 ACCESS_TOKEN 未遮盖的问题。新增回归用例。</text>
+  <rect x="34" y="673" width="1212" height="32" rx="4" fill="#edf4f7"/>
+  <text x="46" y="694" class="small">复核　roundtrip.py　·　每个导出包经格式检查、重新导入和 python3 -I 独立执行。交付包 results.json 列出源摘要、输入、预期结果、跳过节点和缺项错误。</text>
+</svg>

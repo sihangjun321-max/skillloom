@@ -9,10 +9,22 @@ async function test(page) {
   page.on('dialog', dialog => dialog.accept());
   await page.goto(process.env.STUDIO_URL || 'http://127.0.0.1:8765/');
   await page.waitForSelector('.node');
-  assert.equal(await page.locator('.palette').count(), 12);
+  assert.equal(await page.locator('.palette').count(), 13);
   assert.equal(await page.locator('.node').count(), 6);
   assert(await page.isDisabled('#export'));
   if (process.env.SCREENSHOT) await page.screenshot({path: process.env.SCREENSHOT});
+  await page.click('#files');
+  await page.click('#fromSkill');
+  await page.click('#sampleSkill');
+  await page.click('#generate');
+  await page.waitForSelector('#saveAs');
+  assert.equal(await page.locator('.miniGraph g').count(),5);
+  await page.click('[data-index="1"]');
+  assert.match(await page.innerText('#sourcePane .mark'), /闪退/);
+  await page.locator('[data-index="1"]').blur();
+  if (process.env.PROPOSAL_SCREENSHOT) await page.screenshot({path: process.env.PROPOSAL_SCREENSHOT});
+  await page.click('#closeDesk');
+  assert.equal(await page.locator('.node').count(),6);
 
   const run = async () => {
     await page.click('#run');

@@ -1,6 +1,7 @@
 """Private SQLite workspace. All state transitions use short, fenced transactions."""
 import difflib
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -12,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import runner
+import proposal
 from runner import require
 
 
@@ -21,6 +23,8 @@ CREATE TABLE IF NOT EXISTS models(id PRIMARY KEY, user, label, base, model, secr
  temperature, maxTokens, preferred);
 CREATE TABLE IF NOT EXISTS shares(model, user, PRIMARY KEY(model,user));
 CREATE TABLE IF NOT EXISTS drafts(name PRIMARY KEY, owner, rev, flow);
+CREATE TABLE IF NOT EXISTS origins(name PRIMARY KEY, source, mapping);
+CREATE TABLE IF NOT EXISTS proposal_examples(name PRIMARY KEY, samples);
 CREATE TABLE IF NOT EXISTS grants(name, user, rights, PRIMARY KEY(name,user));
 CREATE TABLE IF NOT EXISTS versions(name, version, author, created, flow, PRIMARY KEY(name,version));
 CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY, name, actor, version, input, period, due);
@@ -87,6 +91,7 @@ class Workspace:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.touch(mode=0o600, exist_ok=True)
         self.team = team
+        self.archive_key = secrets.token_bytes(32)
         self.services = {}
         with self.tx() as db:
             db.executescript(SCHEMA)
@@ -161,8 +166,9 @@ class Workspace:
     def debug(self, user, node, value, inputs=None):
         n = dict(node, id="debug")
         require(n["type"] not in runner.HOSTED, "托管节点请发布后测试")
-        if n["type"] in ("start", "end", "parallel"):
-            return dict(output=value, port="out")
+        if n["type"] in ("start", "end", "parallel", "join"):
+            runner.validate_fields(n.get("fields",{}))
+            return dict(output=runner.typed(value,n.get("fields")), port="out")
         ports = {"condition": ["true", "false"], "branch": [*n.get("cases", []), "default"]}.get(n["type"], ["out"])
         flow = dict(name="debug", description="test", nodes=[dict(id="a", type="start"), n, dict(id="b", type="end")],
                     edges=[dict(source="a", port="out", target="debug")] +
@@ -238,7 +244,48 @@ class Workspace:
                     model["shared"] = [r[0] for r in db.execute("SELECT user FROM shares WHERE model=?", (model["id"],))]
             return dict(models=models)
 
+    def archive_proof(self,user,flow):
+        content = dump([user,dict(flow,name="")]).encode()
+        return hmac.new(self.archive_key,content,hashlib.sha256).hexdigest()
+
+    def skill_api(self,user,action,b):
+        archive = bool(b.get("archive"))
+        source = "" if archive else proposal.clean(b["source"])
+        if action == "skill-preview":
+            return dict(source=source)
+        if archive:
+            require(hmac.compare_digest(self.archive_proof(user,b["flow"]),b["archive"]),
+                    "ZIP 工作流已改变，请重新选择文件")
+        if action == "skill-proposal":
+            plan = proposal.generate(self,user,b,source) if not archive else b
+        else:
+            plan = b
+        with self.tx() as db:
+            result = proposal.review(self,user,plan,source,db,archive)
+            if archive:
+                result["archive"] = b["archive"]
+            if action != "skill-proposal-save":
+                return result
+            require(not result["issues"], "请先修复提案 · "+" / ".join(i["message"] for i in result["issues"]))
+            flow = result["flow"]
+            name = flow["name"]
+            require(not db.execute("SELECT 1 FROM drafts WHERE name=?", (name,)).fetchone(),
+                    "名称已存在，请使用新名称，原草稿未改变")
+            require(len(dump(flow).encode())<3500000,"提案过大")
+            db.execute("INSERT INTO drafts VALUES(?,?,1,?)",(name,user,dump(flow)))
+            if not archive:
+                db.execute("INSERT INTO origins VALUES(?,?,?)",(name,source,dump(result["sourceMap"])))
+                if "examples" in b:
+                    samples = b["examples"]
+                    require(isinstance(samples,list) and len(samples)<=50 and len(dump(samples))<=64000 and
+                            all(isinstance(s,dict) and "input" in s and "expected" in s for s in samples),
+                            "测试示例需包含 input 和 expected")
+                    db.execute("INSERT INTO proposal_examples VALUES(?,?)",(name,dump(samples)))
+            return dict(name=name,rev=1)
+
     def api(self, user, action, b):
+        if action in ("skill-preview","skill-proposal","skill-proposal-check","skill-proposal-save"):
+            return self.skill_api(user,action,b)
         if action in ("models","modelSave","modelDelete","modelTest","modelDefault","modelGrant","suggest"):
             return self.model_api(user, action, b)
         if action == "debug":
@@ -281,7 +328,11 @@ class Workspace:
                 db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)", (name,b["user"],dump(b["rights"])))
                 return dict(ok=True)
             if action == "read":
+                origin = db.execute("SELECT * FROM origins WHERE name=?",(name,)).fetchone()
+                examples = db.execute("SELECT samples FROM proposal_examples WHERE name=?",(name,)).fetchone()
                 return dict(rev=rev, flow=json.loads(draft["flow"]), rights=sorted(perms),
+                            origin=dict(source=origin["source"],sourceMap=json.loads(origin["mapping"]),
+                                        examples=json.loads(examples[0]) if examples else []) if origin else None,
                             versions=rows(db, "SELECT version,author,created FROM versions WHERE name=? ORDER BY version DESC", name),
                             grants=rows(db,"SELECT user,rights FROM grants WHERE name=?",name) if "owner" in perms else [])
             if action in ("save","restore","publish"):

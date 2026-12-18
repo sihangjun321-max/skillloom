@@ -1,3 +1,4 @@
+import {fromSkill,editRules,editSchema} from './proposal.js';
 const $ = id => document.getElementById(id);
 const value = id => $(id).value.trim();
 const pretty = x => JSON.stringify(x,null,2);
@@ -66,13 +67,15 @@ export async function boot(editor) {
   $('closeDesk').onclick=close;
   $('desk').onclose=()=>{body('');app.render();};
   $('models').onclick=()=>{open('模型设置');models();};
-  $('workspace').onclick=()=>{
+  function showWorkspace(tab) {
     name=app.project().flow.name;
     if(name!==known) {known=name;revision=0;saved='';}
     open('工作区 · '+account.user,[['草稿与发布',versions],['触发运行',trigger],['运行历史',history],
       ['成员权限',permissions],['AI 编排',suggest]]);
-    $('tab0').click();
-  };
+    $('tab'+tab).click();
+  }
+  $('workspace').onclick=()=>showWorkspace(0);
+  $('fromSkill').onclick=()=>showWorkspace(4);
 }
 
 function models() {
@@ -125,9 +128,10 @@ function models() {
   });
 }
 
-function load(f,rev) {
+function load(f,rev,origin=null) {
   app.checkImport(f);
-  app.load({flow:f,input:'{}'});
+  desk.origin=origin?{...origin,name:f.name}:null;
+  app.load({flow:f,input:origin?.examples?.length?pretty(origin.examples[0].input):'{}'});
   known=name=f.name;revision=rev;saved=JSON.stringify(f);
   close();
 }
@@ -162,7 +166,7 @@ async function versions() {
   account.flows.forEach((f,i)=>{
     click('load'+i,async()=>{
       if(!confirm('载入服务器草稿并替换当前画布？')) return;
-      const d=await api('read',{name:f.name});load(d.flow,d.rev);
+      const d=await api('read',{name:f.name});load(d.flow,d.rev,d.origin);
     });
     click('select'+i,()=>{name=f.name;known=name;revision=0;saved='';return versions();});
   });
@@ -251,9 +255,13 @@ async function permissions() {
   });
 }
 function suggest() {
-  body('<h3>预览 AI 编排建议</h3>'+note('只会发送填写的任务描述。请逐行审阅生成的 Python，确认后替换为新的线性草稿，不会自动运行。')+
+  fromSkill({app,api,profiles,services:desk.services,esc,body,message,load,textMode});
+}
+function textMode() {
+  body(bar(button('convert','从 Skill 生成','chip'))+'<h3>预览 AI 编排建议</h3>'+note('只会发送填写的任务描述。请逐行审阅生成的 Python，确认后替换为新的线性草稿，不会自动运行。')+
     '<label class="field">模型配置<select id="aiProfile">'+profiles.map(p=>'<option value="'+p.id+'">'+esc(p.label)+'</option>').join('')+
     '</select></label>'+area('task','任务描述','')+bar(button('propose','生成建议','primary'))+'<div id="proposal"></div>');
+  click('convert',suggest);
   click('propose',async()=>{
     if(!value('aiProfile')||!value('task')) throw Error('请先保存模型配置并填写需求');
     const task=value('task');
@@ -269,6 +277,8 @@ function suggest() {
 
 export const desk={
   services:[],
+  rules(n) {open('可视化条件');editRules(n,app,close,message);},
+  schema(n) {open('字段类型与必填项');editSchema(n,app,close,message);},
   debug(n,input) {
     open('单节点调试 · '+n.id);
     body(area('data','data · JSON',input)+area('inputs','inputs · 上游 ID 对象','{}',2)+
@@ -281,11 +291,14 @@ export const desk={
     open('连线映射 · '+edge.source+' → '+edge.target);
     body(note('左侧为目标字段名，右侧为上游路径。例如 {"title":"items.0.name","original":"$"}。空对象保留原始输入。')+
       area('mapping','字段映射 · JSON',pretty(edge.mapping||{}))+
+      area('edgeFields','映射后校验 · JSON，例如 {"title":{"type":"string","required":true}}',pretty(edge.fields||{}),3)+
       bar(button('mapSave','应用映射','primary')+button('disconnect','删除连线','danger')));
     click('mapSave',()=>{
       const m=JSON.parse(value('mapping'));
       if(!m||Array.isArray(m)||typeof m!=='object'||!Object.values(m).every(x=>typeof x==='string'&&x)) throw Error('映射应为字段路径对象');
-      app.mutate(()=>{if(Object.keys(m).length) edge.mapping=m;else delete edge.mapping;});close();
+      const f=JSON.parse(value('edgeFields'));
+      app.mutate(()=>{if(Object.keys(m).length) edge.mapping=m;else delete edge.mapping;
+        if(Object.keys(f).length) edge.fields=f;else delete edge.fields;});close();
     });
     click('disconnect',()=>{app.mutate(f=>f.edges.splice(f.edges.indexOf(edge),1));close();});
   },

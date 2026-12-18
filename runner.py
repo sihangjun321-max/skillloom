@@ -1,6 +1,7 @@
 """Portable Skillloom runtime. Only run workflows whose code you trust."""
 import ast
 import json
+import operator
 import os
 import re
 import signal
@@ -19,7 +20,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 TIMEOUT = 30
 TYPES = {"start", "end", "parallel", "condition", "branch", "llm", "skill", "python"}
 HOSTED = {"wait", "approval", "business"}
-TYPES.update(HOSTED | {"iterate"})
+TYPES.update(HOSTED | {"iterate", "join"})
 LIMITS = dict(steps=500, models=30, tokens=65536, tools=60)
 
 
@@ -33,6 +34,71 @@ def limits(flow):
     require(isinstance(budget, dict) and all(k in LIMITS and type(v) is int and 0 < v <= LIMITS[k]
             for k, v in budget.items()), f"预算需为正整数，上限 {LIMITS}")
     return {**LIMITS, **budget}
+
+
+FIELD_TYPES = {"string": (str,), "integer": (int,), "number": (float,int), "boolean": (bool,),
+               "object": (dict,), "array": (list,)}
+OPS = {"eq": operator.eq, "ne": operator.ne, "gt": operator.gt, "gte": operator.ge,
+       "lt": operator.lt, "lte": operator.le, "contains": operator.contains,
+       "startsWith": str.startswith, "endsWith": str.endswith}
+
+
+def validate_fields(fields):
+    require(isinstance(fields,dict), "字段声明需要 JSON 对象")
+    for key, spec in fields.items():
+        require(re.fullmatch(r"[\w-]+",key) and isinstance(spec,dict)
+                and spec.keys() <= {"type","default","required"} and spec.get("type") in FIELD_TYPES
+                and type(spec.get("required",False)) is bool, f"字段声明无效 {key}")
+        if "default" in spec:
+            require(type(spec["default"]) in FIELD_TYPES[spec["type"]], f"{key} 默认值类型错误")
+
+
+def typed(data, fields):
+    if not fields:
+        return data
+    require(isinstance(data,dict), "需要对象，字段包括 " + ", ".join(fields))
+    result = dict(data)
+    for k, spec in fields.items():
+        if k not in result and "default" in spec:
+            result[k] = spec["default"]
+        require(k in result or not spec.get("required"), f"请补充必填字段 {k}")
+        if k in result:
+            require(type(result[k]) in FIELD_TYPES[spec["type"]], f"{k} 需要 {spec['type']}")
+    return result
+
+
+def lookup(data, path):
+    for key in [] if path == "$" else path.split("."):
+        if isinstance(data, list) and key.isdigit() and int(key) < len(data):
+            data = data[int(key)]
+        elif isinstance(data,dict) and key in data:
+            data = data[key]
+        else:
+            raise ValueError(f"缺少字段 {path}")
+    return data
+
+
+def validate_rules(node, count):
+    rules = node["rules"]
+    require("expression" not in node and isinstance(rules,list) and len(rules)==count,
+            f"{node['id']}: 需要 {count} 组可视化条件，不能混用表达式")
+    for rule in rules:
+        require(rule["mode"] in ("all","any") and isinstance(rule["tests"],list)
+                and 1 <= len(rule["tests"]) <= 32, "请配置且 / 或条件")
+        for t in rule["tests"]:
+            require(t["op"] in OPS and "value" in t and re.fullmatch(r"\$|[\w-]+(?:\.[\w-]+)*",t["field"]),
+                    f"{node['id']}: 请检查字段、运算符和值")
+
+
+def matches(rule, data):
+    def test(t):
+        x = lookup(data,t["field"])
+        try:
+            return OPS[t["op"]](x,t["value"])
+        except TypeError as exc:
+            raise ValueError(f"{t['field']} 的值不适用于 {t['op']}") from exc
+    check = all if rule["mode"] == "all" else any
+    return check(test(t) for t in rule["tests"])
 
 
 def validate(flow, depth=0, hosted=False, debug_inputs=None):
@@ -58,7 +124,10 @@ def validate(flow, depth=0, hosted=False, debug_inputs=None):
         require(a in ids and b in ids and edge not in seen, "连线重复或指向不存在的节点")
         seen.add(edge)
         mapping = e.get("mapping", {})
+        validate_fields(e.get("fields",{}))
         require(isinstance(mapping, dict), "映射必须是对象")
+        if mapping:
+            require(e.get("fields",{}).keys() <= mapping.keys(), f"{b}: 声明了未映射的目标字段")
         for dest, src in mapping.items():
             require(re.fullmatch(r"[\w-]+", dest) and isinstance(src, str)
                     and (src == "$" or re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", src)), f"{a}: 映射格式错误")
@@ -70,6 +139,13 @@ def validate(flow, depth=0, hosted=False, debug_inputs=None):
     for n in nodes:
         i, kind = n["id"], n["type"]
         require(kind in TYPES, f"{i}: 未知节点类型")
+        if "fields" in n:
+            require(kind in ("start","end","join","llm"), f"{i}: 此节点不支持字段声明")
+            validate_fields(n["fields"])
+        if kind == "join":
+            require(len({e["source"] for e in incoming[i]}) >= 2, f"{i}: 汇合至少需要两个来源")
+        if "rules" in n:
+            require(kind in ("condition","branch"), f"{i}: 此节点不支持分支条件")
         require(kind == "llm" or "tools" not in n, "仅 LLM 节点可以绑定工具")
         require(hosted or kind not in HOSTED, f"{i}: 此节点需要在工作区发布运行，不能独立导出")
         require(not ({"apiKey","api_key","secret","base","baseUrl","authorization"} & n.keys()),
@@ -84,7 +160,10 @@ def validate(flow, depth=0, hosted=False, debug_inputs=None):
             require(len({e["target"] for e in outgoing[i]}) >= 2, f"{i}: 并行节点至少连接两个目标")
             expected *= len(ports)
         if kind in ("condition", "branch"):
-            compile(n.get("expression", ""), i, "eval")
+            if "rules" in n:
+                validate_rules(n,1 if kind=="condition" else len(n["cases"]))
+            else:
+                compile(n.get("expression", ""), i, "eval")
             expected = ["true", "false"]
             if kind == "branch":
                 cases = n.get("cases", [])
@@ -98,7 +177,7 @@ def validate(flow, depth=0, hosted=False, debug_inputs=None):
         if kind == "iterate":
             require(type(n["rounds"]) is int and 1 <= n["rounds"] <= 100, "轮次上限为 1 到 100")
             compile(n["until"], i, "eval")
-        if kind in ("condition","branch","python","iterate"):
+        if kind in ("condition","branch","python","iterate") and "rules" not in n:
             upstream = {e["source"] for e in incoming[i]} if debug_inputs is None else set(debug_inputs)
             if kind == "iterate":
                 upstream.add("round")
@@ -206,6 +285,8 @@ def chat(node, data, config=None, messages=None):
         else:
             messages = [{"role": "user", "content": node["prompt"].replace("{{data}}", text)}]
     body = {"model": node["model"], "messages": messages}
+    if "responseFormat" in node:
+        body["response_format"] = node["responseFormat"]
     if "temperature" in node:
         body["temperature"] = node["temperature"]
     if "maxTokens" in node:
@@ -281,6 +362,13 @@ def model(node, data, ctx, path):
 
 def evaluate(node, data, inputs, ctx, path):
     kind = node["type"]
+    if kind in ("start","end","join"):
+        return typed(data,node.get("fields")), "out"
+    if "rules" in node:
+        for k, rule in enumerate(node["rules"]):
+            if matches(rule,data):
+                return data, "true" if kind == "condition" else node["cases"][k]
+        return data, "false" if kind == "condition" else "default"
     if kind == "python":
         return script(data, inputs, node, ctx.isolated), "out"
     if kind == "iterate":
@@ -300,7 +388,10 @@ def evaluate(node, data, inputs, ctx, path):
         key = str(script(data, inputs, node, ctx.isolated))
         return data, key if key in node["cases"] else "default"
     if kind == "llm" or (kind == "skill" and "instructions" in node):
-        return model(node, data, ctx, path), "out"
+        answer = model(node, data, ctx, path)
+        if node.get("fields"):
+            answer = typed(json.loads(answer),node["fields"])
+        return answer, "out"
     if kind == "skill":
         return execute(node["workflow"], data, ctx, path+"/")["output"], "out"
     if kind in HOSTED:
@@ -310,19 +401,22 @@ def evaluate(node, data, inputs, ctx, path):
 
 def mapped(edges, inputs):
     if not edges[0].get("mapping"):
-        return next(iter(inputs.values())) if len(inputs) == 1 else inputs
+        values = {e["source"]:typed(inputs[e["source"]],e.get("fields")) for e in edges}
+        return next(iter(values.values())) if len(values) == 1 else values
     obj = {}
     for edge in edges:
-        for dest, source in edge["mapping"].items():
-            x = inputs[edge["source"]]
-            for p in [] if source == "$" else source.split("."):
-                if isinstance(x, list) and p.isdigit() and int(p) < len(x):
-                    x = x[int(p)]
-                elif isinstance(x, dict) and p in x:
-                    x = x[p]
-                else:
-                    raise ValueError(f"{edge['source']}: 缺少字段 {source}")
-            obj[dest] = x
+        try:
+            part = {}
+            for dest,src in edge["mapping"].items():
+                try:
+                    part[dest] = lookup(inputs[edge["source"]],src)
+                except ValueError:
+                    if "default" not in edge.get("fields",{}).get(dest,{}):
+                        raise
+            require(not obj.keys() & part.keys(), "映射字段冲突")
+            obj.update(typed(part,edge.get("fields")))
+        except ValueError as exc:
+            raise ValueError(f"{edge['source']}: {exc}") from exc
     return obj
 
 
