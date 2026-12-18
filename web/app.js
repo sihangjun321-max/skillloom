@@ -1,3 +1,4 @@
+import {desk, credentials, team, profiles, boot} from './workspace.js';
 const $ = id => document.getElementById(id);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
@@ -28,6 +29,10 @@ const icon = (name, size=17) => '<svg aria-hidden="true" width="'+size+'" height
 paths.play = paths.start;
 paths.box = paths.skill;
 paths.workflow = paths.parallel;
+paths.iterate = 'M3 11a9 9 0 1 1 2 7M3 4v7h7';
+paths.wait = 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2';
+paths.approval = 'M5 3h14v18H5zM8 12l3 3 5-6';
+paths.business = 'M4 7h16v13H4zM9 7V4h6v3M4 12h16M12 10v4';
 document.querySelectorAll('[data-i]').forEach(el => el.outerHTML = icon(el.dataset.i));
 
 const types = {
@@ -39,12 +44,18 @@ const types = {
   condition:['判断','If / Else','#cb5292','#fbe7f3','条件判断'],
   branch:['分支','Switch','#257f9d','#dff4f8','按值选择路径'],
   parallel:['并行','Parallel','#6459d6','#eeebff','并行执行'],
+  iterate:['有界迭代','Loop','#2479aa','#e6f5ff','满足条件后停止'],
+  approval:['人工审批','Review','#ac602b','#fff2da','等待所有者审批'],
+  wait:['定时等待','Wait','#8861a8','#f4ebfd','到期继续'],
+  business:['业务服务','Service','#107676','#def6f5','调用已注册服务'],
 };
 const theme = t => '--tone:'+types[t][2]+';--pale:'+types[t][3];
 const tile = t => '<span class="tile" style="'+theme(t)+'">'+icon(t,20)+'</span>';
 const defaults = {
   python:{code:'result = data'}, llm:{model:'gpt-4o-mini',prompt:'请总结以下内容：\n{{data}}'},
   condition:{expression:'bool(data)'},branch:{expression:'data["category"]',cases:['A','B']},
+  iterate:{code:'result = data + 1',until:'data >= 3',rounds:5},
+  wait:{seconds:60}, approval:{message:'请核对输入后审批'}, business:{service:'sha256',config:{}},
 };
 const demo = await (await fetch('/demo.json')).json();
 const example = {flow:demo, input:'"更新后无法登录，点击订单页面就闪退，希望尽快修复。"'};
@@ -52,7 +63,7 @@ const key = 'skillloom.v1';
 const canvas = $('canvas');
 const width = 184;
 const past = [], future = [];
-let flow, input, selected, pending, run, busy=false, error='', logs=false, importing=null;
+let flow, input, selected, pending, run, busy=false, error='', logs=false, importing=null, toolMode=false;
 let tx=0, ty=0, scale=1, drag, mapArea, timer;
 const node = id => flow.nodes.find(n => n.id === id);
 const current = () => JSON.stringify({flow,input});
@@ -72,6 +83,7 @@ function notify(message) {
   timer=setTimeout(()=>$('toast').hidden=true,3500);
 }
 function saveLocal() {
+  if(team) {$('saved').textContent='团队模式 · 手动保存';return;}
   try {
     localStorage.setItem(key,current());
     $('saved').innerHTML=icon('check',14)+'已保存到本地';
@@ -107,7 +119,7 @@ function newProject(project) {
 function palette() {
   $('types').replaceChildren();
   const query=$('search').value.trim().toLowerCase();
-  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill']],['流程控制',['condition','branch','parallel']]]) {
+  for(const [title,list] of [['基础节点',['start','end']],['任务节点',['python','llm','skill']],['流程控制',['condition','branch','parallel','iterate']],['工作区专用',['approval','wait','business']]]) {
     const matches=list.filter(t=>[t,...types[t]].join(' ').toLowerCase().includes(query));
     if(!matches.length) continue;
     $('types').insertAdjacentHTML('beforeend','<div class="group">'+title+'</div>');
@@ -133,6 +145,7 @@ function add(type, point) {
   if(!point) while(flow.nodes.some(n=>Math.abs(n.x-x)<width+5 && n.y<y+120 && n.y+height(n)>y-10)) y+=140;
   checkpoint();
   flow.nodes.push({id,type,label:types[type][0],x,y,...structuredClone(defaults[type]||{})});
+  if(type==='llm' && profiles[0]?.preferred) applyProfile(node(id),profiles[0]);
   selected=id; pending=null; changed();
   if(!point) fit();
 }
@@ -200,8 +213,8 @@ function drawWires() {
     const d=Math.max(36,Math.abs(x-xx)*.53);
     const path='M'+x+','+y+' C'+(x+d)+','+y+' '+(xx-d)+','+yy+' '+xx+','+yy;
     const live=run?.trace.some(t=>t.id===e.source && t.port===e.port);
-    return '<path class="hit" data-edge="'+i+'" d="'+path+'"><title>点击删除连接</title></path>'+
-      '<path class="wire '+(live?'live':'')+'" d="'+path+'"/>'+
+    return '<path class="hit" data-edge="'+i+'" d="'+path+'"><title>编辑映射或删除连接</title></path>'+
+      '<path class="wire '+(live?'live':'')+(e.mapping?' mapped':'')+'" d="'+path+'"/>'+
       '<path class="arrow" fill="'+(live?'#18a882':'#9eaeaf')+'" d="M'+(xx-10)+' '+yy+' l-7 -4v8Z"/>';
   }).join('');
 }
@@ -235,6 +248,18 @@ function field(label,key,value,rows=0,code=false) {
     '<input'+attrs+' value="'+text+'">')+'</label>';
 }
 const note = text => '<p class="note">'+text+'</p>';
+function applyProfile(n,p) {
+  if(!p) {delete n.profile;return;}
+  Object.assign(n,{profile:p.id,model:p.model,temperature:p.temperature,maxTokens:p.maxTokens});
+}
+function modelFields(n) {
+  const missing=n.profile&&!profiles.some(p=>p.id===n.profile);
+  return '<label class="field">模型配置<select id="provider"><option value="">环境变量</option>'+
+    (missing?'<option selected disabled>配置不可用，请重新选择</option>':'')+
+    profiles.map(p=>'<option value="'+p.id+'" '+(p.id===n.profile?'selected':'')+'>'+escapeHTML(p.label)+'</option>').join('')+
+    '</select></label><button id="manage">管理模型配置</button>'+field('模型 ID','model',n.model)+
+    '<div class="pair">'+field('温度 · 0–2','temperature',n.temperature??'')+field('最大输出','maxTokens',n.maxTokens??'')+'</div>';
+}
 function inspector(n) {
   if(!n) return note('在画布上选择节点，或从节点库添加。');
   let html='<div class="row">'+tile(n.type)+'<div><h2>'+types[n.type][0]+'</h2><div class="muted">ID · '+
@@ -243,20 +268,31 @@ function inspector(n) {
   if(n.type==='start') {
     html+=field('测试输入 · JSON','input',input,5,true)+note('支持字符串、数组和对象。测试输入不会打包进 Skill。')+
       '<div class="separator"></div><h2>Skill 信息</h2>'+field('名称','name',flow.name)+
-      field('用途与触发场景','description',flow.description,4);
+      field('用途与触发场景','description',flow.description,4)+
+      '<div class="separator"></div><h2>整次运行预算</h2><div class="pair">'+
+      Object.entries({steps:'总步数',models:'模型请求',tokens:'输出预留',tools:'工具调用'}).map(([k,v])=>
+        field(v,'budget-'+k,flow.budget?.[k]??({steps:500,models:30,tokens:65536,tools:60})[k])).join('')+
+      '</div>'+note('嵌套和重试共享预算。每次模型请求按最大输出预留 token。');
   } else if(n.type==='python') {
     html+=field('Python 3 脚本','code',n.code,11,true)+note('从 data 读取输入，将结果赋给 result。可用 inputs 按上游节点 ID 取值。脚本限时 30 秒。');
   } else if(n.type==='llm') {
-    html+=field('模型 ID','model',n.model)+field('提示词','prompt',n.prompt,8)+
-      note('使用 {{data}} 引用输入。在启动服务前设置 SKILLLOOM_BASE_URL 和 SKILLLOOM_API_KEY。');
+    html+=modelFields(n)+field('提示词','prompt',n.prompt,5)+note('使用 {{data}} 引用输入。绑定的可执行技能将由模型按需调用。')+
+      (n.tools||[]).map((t,i)=>'<details><summary>'+escapeHTML(t.name)+'</summary><pre>'+escapeHTML(pretty(t))+'</pre><button data-unbind="'+i+'">移除</button></details>').join('')+
+      '<button class="outline" id="bind">绑定可执行 Skill</button>';
   } else if(n.type==='skill') {
     html+='<div class="separator"></div><h3>'+escapeHTML(n.workflow?.name || '复用 Skill')+'</h3>'+
       note(escapeHTML(n.workflow?.description || '选择 SkillLoom ZIP、工作流 JSON 或纯指令 SKILL.md。'))+
       '<button class="outline" id="attach">'+icon('upload')+'导入 Skill</button>'+
       (n.workflow?'<details><summary>查看嵌套工作流</summary><pre>'+escapeHTML(pretty(n.workflow))+'</pre></details>':'');
-    if('instructions' in n) html+=field('模型 ID','model',n.model)+field('SKILL.md','instructions',n.instructions,10,true)+
+    if('instructions' in n) html+=modelFields(n)+field('SKILL.md','instructions',n.instructions,10,true)+
       note('指令和输入将发给模型。不会加载外部引用或执行技能目录中的脚本。');
-  } else if(n.type==='condition'||n.type==='branch') {
+  } else if(n.type==='iterate') {
+    html+=field('每轮脚本','code',n.code,5,true)+field('停止表达式','until',n.until,3,true)+field('最多轮次','rounds',n.rounds)+note('上一轮结果传给 data。inputs["round"] 从 1 开始。达到上限仍未满足条件会报错。');
+  } else if(n.type==='approval') html+=field('审批事项','message',n.message,4)+note('发布运行后，由所有者在运行详情里审批。');
+  else if(n.type==='wait') html+=field('等待秒数','seconds',n.seconds)+note('无需保持浏览器打开，服务会在到期后继续。');
+  else if(n.type==='business') html+=field('服务 ID','service',n.service)+note('可用服务 · '+escapeHTML(desk.services.join('、')))+
+    '<button class="outline" id="serviceConfig">配置服务参数</button><pre>'+escapeHTML(pretty(n.config))+'</pre>';
+  else if(n.type==='condition'||n.type==='branch') {
     html+=field('Python 表达式','expression',n.expression,4,true);
     if(n.type==='branch') html+=field('分支值 · 英文逗号分隔','cases',n.cases.join(', '))+
       note('表达式结果按字符串匹配，未匹配时走 default。修改分支值后请检查连线。');
@@ -267,6 +303,7 @@ function inspector(n) {
   }
   const sources=flow.edges.filter(e=>e.target===n.id).map(e=>e.source);
   if(sources.length) html+='<h3>上游 ID</h3><code>'+escapeHTML(sources.join(', '))+'</code>';
+  if(!['approval','wait','business'].includes(n.type)) html+='<div class="separator"></div><button class="outline" id="debug">单节点调试</button>';
   const record=run?.trace.find(t=>t.id===n.id);
   if(record) html+='<h3>本次输出</h3><pre>'+escapeHTML(pretty(record.output)??'未选中该路径')+'</pre>';
   return html;
@@ -278,7 +315,7 @@ function info() {
   const skipped=run.trace.filter(t=>t.status==='skipped').length;
   return '<div class="success">验证通过 · '+run.duration+' ms</div><h2>最终输出</h2><pre>'+
     escapeHTML(pretty(run.output))+'</pre>'+(skipped?'<p class="notice">本次输入跳过 '+skipped+' 个节点。建议再测试其他分支。</p>':'')+
-    '<h3>执行明细</h3>'+run.trace.map(t=>'<details><summary><span>'+
+    '<details><summary>预算与工具记录</summary><pre>'+escapeHTML(pretty({usage:run.usage,events:run.events}))+'</pre></details><h3>执行明细</h3>'+run.trace.map(t=>'<details><summary><span>'+
       (t.status==='ok'?Math.round(t.end-t.start)+' ms':'跳过')+'</span>'+escapeHTML(node(t.id).label||t.id)+
       '</summary><pre>'+escapeHTML(pretty(t.output)??'未选中该路径')+'</pre></details>').join('');
 }
@@ -299,6 +336,16 @@ function render() {
   $('details').innerHTML=logs?info():inspector(node(selected));
   if($('delete')) $('delete').onclick=()=>remove(selected);
   if($('attach')) $('attach').onclick=()=>openFile(selected);
+  if($('bind')) $('bind').onclick=()=>openFile(selected,true);
+  if($('debug')) $('debug').onclick=()=>desk.debug(node(selected),input);
+  if($('manage')) $('manage').onclick=()=>$('models').click();
+  if($('provider')) $('provider').onchange=e=>{
+    checkpoint();applyProfile(node(selected),profiles.find(p=>p.id===e.target.value));changed();
+  };
+  if($('serviceConfig')) $('serviceConfig').onclick=()=>desk.config(node(selected));
+  document.querySelectorAll('[data-unbind]').forEach(b=>b.onclick=()=>{
+    checkpoint();node(selected).tools.splice(Number(b.dataset.unbind),1);changed();
+  });
 }
 $('details').addEventListener('input',e=>{
   const key=e.target.dataset.field;
@@ -307,6 +354,10 @@ $('details').addEventListener('input',e=>{
   const n=node(selected), v=e.target.value;
   if(key==='input') input=v;
   else if(key==='name'||key==='description') flow[key]=v;
+  else if(key.startsWith('budget-')) (flow.budget??={})[key.slice(7)]=Number(v);
+  else if(['maxTokens','temperature','seconds','rounds'].includes(key)) {
+    if(v==='') delete n[key]; else n[key]=Number(v);
+  }
   else if(key==='cases') n.cases=v.split(/[,，]/).map(s=>s.trim()).filter(Boolean);
   else n[key]=v;
   pending=null; run=null; error='';
@@ -329,7 +380,7 @@ canvas.onpointerdown=e=>{
   const port=e.target.closest('.port');
   const edge=e.target.dataset.edge;
   if(edge!==undefined) {
-    checkpoint(); flow.edges.splice(Number(edge),1); pending=null; changed(); return;
+    pending=null; desk.edge(flow.edges[Number(edge)]); return;
   }
   if(port) {
     e.preventDefault();
@@ -397,7 +448,7 @@ $('edit').onclick=()=>{logs=false;render();};
 $('help').onclick=()=>$('guide').showModal();
 document.onkeydown=e=>{
   if(e.key==='Escape') {pending=null;drag=null;drawNodes();$('menu').hidden=true;}
-  if(e.target.matches('input,textarea')||$('guide').open) return;
+  if(e.target.matches('input,textarea,select')||document.querySelector('dialog[open]')) return;
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z') {
     e.preventDefault(); $(e.shiftKey?'redo':'undo').click();
   }
@@ -405,7 +456,7 @@ document.onkeydown=e=>{
 };
 
 async function post(path,body) {
-  const response=await fetch('/'+path,{method:'POST',headers:{'X-Skillloom':'1'},
+  const response=await fetch('/'+path,{method:'POST',headers:credentials(),
     body:body instanceof File?body:JSON.stringify(body)});
   if(!response.ok) throw Error((await response.json()).error || '请求失败，请刷新');
   return path==='export'?response.blob():response.json();
@@ -415,8 +466,9 @@ function download(blob,name) {
   link.href=URL.createObjectURL(blob);link.download=name;link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),10000);
 }
-function openFile(id=null) {
-  $('file').accept=id?'.json,.zip,.md':'.json,.zip';
+function openFile(id=null,tool=false) {
+  toolMode=tool;
+  $('file').accept=id&&!tool?'.json,.zip,.md':'.json,.zip';
   importing=id; $('file').value=''; $('file').click();
 }
 function checkImport(f,depth=0) {
@@ -435,12 +487,13 @@ $('file').onchange=async()=>{
   if(!file) return;
   try {
     if(file.size>4194304) throw Error('文件超过 4 MiB');
-    if(importing && /\.md$/i.test(file.name)) {
+    if(importing && !toolMode && /\.md$/i.test(file.name)) {
       const instructions=await file.text();
       checkpoint();
       const n=node(importing);
       delete n.workflow;
       Object.assign(n,{instructions,model:n.model||defaults.llm.model});
+      if(!n.profile && profiles[0]?.preferred) applyProfile(n,profiles[0]);
       changed();return;
     }
     const f=file.name.toLowerCase().endsWith('.zip')?await post('unpack',file):JSON.parse(await file.text());
@@ -448,7 +501,8 @@ $('file').onchange=async()=>{
     if(importing) {
       checkpoint();
       const n=node(importing);
-      delete n.instructions;delete n.model;
+      if(toolMode) {(n.tools??=[]).push(f);changed();return;}
+      delete n.instructions;delete n.model;delete n.profile;delete n.temperature;delete n.maxTokens;
       n.workflow=f;changed();
     }
     else newProject({flow:f,input:'{}'});
@@ -486,9 +540,11 @@ $('export').onclick=async()=>{
     if(proof===run?.proof) download(blob,name+'.zip');
   } catch(e) {notify(e.message);run=null;render();}
 };
+await boot({post,escapeHTML,render,checkImport,project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project);},
+  mutate:action=>{checkpoint();action(flow);changed();}});
 palette();
 try {
-  const draft=JSON.parse(localStorage.getItem(key));
+  const draft=!team && JSON.parse(localStorage.getItem(key));
   if(draft) checkImport(draft.flow);
   replaceProject(draft||example);
 } catch {

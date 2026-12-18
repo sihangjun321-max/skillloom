@@ -1,4 +1,5 @@
 """Portable Skillloom runtime. Only run workflows whose code you trust."""
+import ast
 import json
 import os
 import re
@@ -6,16 +7,20 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from graphlib import TopologicalSorter
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 
 TIMEOUT = 30
 TYPES = {"start", "end", "parallel", "condition", "branch", "llm", "skill", "python"}
+HOSTED = {"wait", "approval", "business"}
+TYPES.update(HOSTED | {"iterate"})
+LIMITS = dict(steps=500, models=30, tokens=65536, tools=60)
 
 
 def require(ok, message):
@@ -23,13 +28,21 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def validate(flow, depth=0):
+def limits(flow):
+    budget = flow.get("budget", {})
+    require(isinstance(budget, dict) and all(k in LIMITS and type(v) is int and 0 < v <= LIMITS[k]
+            for k, v in budget.items()), f"预算需为正整数，上限 {LIMITS}")
+    return {**LIMITS, **budget}
+
+
+def validate(flow, depth=0, hosted=False, debug_inputs=None):
     require(depth <= 4 and isinstance(flow, dict), "Invalid or deeply nested workflow")
     require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", flow.get("name", ""))
             and len(flow["name"]) <= 64, "Skill 名称请使用小写英文、数字和连字符，最长 64 位")
     desc = flow.get("description", "")
     require(isinstance(desc, str) and desc.strip() and len(desc) <= 1024
             and not set("<>") & set(desc), "请填写 Skill 描述，最多 1024 字，不含尖括号")
+    limits(flow)
     nodes = flow["nodes"]
     require(2 <= len(nodes) <= 100, "每个流程需要 2 到 100 个节点")
     ids = {n["id"] for n in nodes}
@@ -38,15 +51,31 @@ def validate(flow, depth=0):
     for kind in ("start", "end"):
         require(sum(n["type"] == kind for n in nodes) == 1, f"需要恰好一个 {kind} 节点")
     incoming, outgoing = defaultdict(list), defaultdict(list)
+    seen, targets = set(), defaultdict(set)
     for e in flow["edges"]:
         a, b = e["source"], e["target"]
-        require(a in ids and b in ids and e not in incoming[b], "连线重复或指向不存在的节点")
+        edge = a, b, e["port"]
+        require(a in ids and b in ids and edge not in seen, "连线重复或指向不存在的节点")
+        seen.add(edge)
+        mapping = e.get("mapping", {})
+        require(isinstance(mapping, dict), "映射必须是对象")
+        for dest, src in mapping.items():
+            require(re.fullmatch(r"[\w-]+", dest) and isinstance(src, str)
+                    and (src == "$" or re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", src)), f"{a}: 映射格式错误")
+            require(dest not in targets[b], f"{b}: 重复目标字段 {dest}")
+            targets[b].add(dest)
         incoming[b].append(e)
         outgoing[a].append(e)
     sorter = TopologicalSorter()
     for n in nodes:
         i, kind = n["id"], n["type"]
         require(kind in TYPES, f"{i}: 未知节点类型")
+        require(kind == "llm" or "tools" not in n, "仅 LLM 节点可以绑定工具")
+        require(hosted or kind not in HOSTED, f"{i}: 此节点需要在工作区发布运行，不能独立导出")
+        require(not ({"apiKey","api_key","secret","base","baseUrl","authorization"} & n.keys()),
+                "请通过模型设置管理接口和密钥")
+        if targets[i]:
+            require(all(e.get("mapping") for e in incoming[i]), f"{i}: 汇合时请为所有输入连线指定映射")
         require(bool(incoming[i]) == (kind != "start"), f"{i}: 请检查输入连线")
         sorter.add(i, *(e["source"] for e in incoming[i]))
         ports = [e["port"] for e in outgoing[i]]
@@ -63,18 +92,44 @@ def validate(flow, depth=0):
                 require(cases and all(isinstance(v, str) and v.strip() for v in cases)
                         and len(set(expected)) == len(expected), f"{i}: 分支值不能为空、重复或使用 default")
         require(sorted(ports) == sorted(expected), f"{i}: 请检查输出连线，需要 {expected}")
-        if kind == "python":
+        if kind in ("python", "iterate"):
             require(n.get("code", "").strip(), f"{i}: 缺少脚本")
             compile(n["code"], i, "exec")
+        if kind == "iterate":
+            require(type(n["rounds"]) is int and 1 <= n["rounds"] <= 100, "轮次上限为 1 到 100")
+            compile(n["until"], i, "eval")
+        if kind in ("condition","branch","python","iterate"):
+            upstream = {e["source"] for e in incoming[i]} if debug_inputs is None else set(debug_inputs)
+            if kind == "iterate":
+                upstream.add("round")
+            fields = {"condition":["expression"],"branch":["expression"],"python":["code"],"iterate":["code","until"]}
+            for key in fields[kind]:
+                for ref in ast.walk(ast.parse(n[key])):
+                    if (isinstance(ref,ast.Subscript) and isinstance(ref.ctx,ast.Load)
+                            and isinstance(ref.value,ast.Name) and ref.value.id == "inputs"
+                            and isinstance(ref.slice,ast.Constant) and isinstance(ref.slice.value,str)):
+                        require(ref.slice.value in upstream, f"{i}: 不存在上游 {ref.slice.value}")
+        if kind == "wait":
+            require(type(n["seconds"]) is int and 1 <= n["seconds"] <= 2592000, "等待 1 到 2592000 秒")
+        if kind == "approval":
+            require(n["message"].strip(), "请填写审批事项")
+        if kind == "llm" or (kind == "skill" and "instructions" in n):
+            require(re.fullmatch("[a-z0-9]{0,32}", n.get("profile", "")), "模型配置 ID 无效")
+            require(0 <= n.get("temperature", 1) <= 2 and type(n.get("maxTokens", 1)) is int
+                    and 1 <= n.get("maxTokens", 1) <= 65536, "请检查温度和最大输出")
         if kind == "llm":
             require(n.get("model", "").strip() and n.get("prompt", "").strip(), f"{i}: 缺少模型或提示词")
+            tools = n.get("tools", [])
+            require(len(tools) <= 8 and len({t["name"] for t in tools}) == len(tools), "最多绑定 8 个不同技能")
+            for tool in tools:
+                validate(tool, depth + 1, hosted)
         if kind == "skill":
             if "instructions" in n:
                 require("workflow" not in n and n["instructions"].strip() and n.get("model", "").strip(),
                         f"{i}: 指令型 Skill 需要模型和 SKILL.md")
             else:
                 require("workflow" in n, f"{i}: 请导入 Skill")
-                validate(n["workflow"], depth + 1)
+                validate(n["workflow"], depth + 1, hosted)
     sorter.prepare()
     return sorter, incoming
 
@@ -82,7 +137,16 @@ def validate(flow, depth=0):
 # Run in a separate interpreter for timeout enforcement, not as a security sandbox.
 CHILD = """
 import contextlib, json, sys
-data, inputs, code, expression = json.load(sys.stdin)
+data, inputs, code, expression, isolated = json.load(sys.stdin)
+if isolated:
+    import ctypes, resource, math, re, datetime, statistics, socket, hashlib
+    resource.setrlimit(resource.RLIMIT_CPU, (10,10))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1048576,1048576))
+    if sys.platform != "darwin":
+        raise RuntimeError("No hosted sandbox on this platform")
+    error = ctypes.c_char_p()
+    if ctypes.CDLL("/usr/lib/libsandbox.dylib").sandbox_init(b"(version 1)(deny default)", 0, ctypes.byref(error)):
+        raise RuntimeError("Sandbox initialization failed")
 scope = {"data": data, "inputs": inputs}
 with contextlib.redirect_stdout(sys.stderr):
     if expression:
@@ -96,17 +160,17 @@ json.dump(result, sys.stdout, allow_nan=False)
 """
 
 
-def script(data, inputs, node):
+def script(data, inputs, node, isolated=False):
     expression = node["type"] != "python"
     code = node["expression" if expression else "code"]
-    payload = json.dumps([data, inputs, code, expression], allow_nan=False)
-    with tempfile.TemporaryDirectory() as cwd:
+    payload = json.dumps([data, inputs, code, expression, isolated], allow_nan=False)
+    with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-X", "utf8", "-c", CHILD], cwd=cwd,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True, env={k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ})
+            [sys.executable, "-I", *(["-SB"] if isolated else []), "-X", "utf8", "-c", CHILD], cwd=cwd,
+            stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
+            start_new_session=True, env={} if isolated else {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ})
         try:
-            out, err = proc.communicate(payload.encode(), timeout=TIMEOUT)
+            proc.communicate(payload.encode(), timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -114,49 +178,157 @@ def script(data, inputs, node):
                 proc.kill()
             proc.communicate()
             raise ValueError(f"Python timeout ({TIMEOUT}s)") from None
+        stdout.seek(0)
+        stderr.seek(0)
+        out, err = stdout.read(), stderr.read()
     require(proc.returncode == 0, err.decode(errors="replace")[-1200:])
     return json.loads(out)
 
 
-def chat(node, data):
-    base = os.getenv("SKILLLOOM_BASE_URL", "https://api.openai.com/v1")
-    key = os.getenv("SKILLLOOM_API_KEY", "")
-    require(key or os.getenv("SKILLLOOM_BASE_URL"), "请设置 SKILLLOOM_API_KEY 或本地 SKILLLOOM_BASE_URL")
-    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
-    if node["type"] == "skill":
-        messages = [{"role": "system", "content": node["instructions"]},
-                    {"role": "user", "content": text}]
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def chat(node, data, config=None, messages=None):
+    if config is None:
+        prefix = "SKILLLOOM_" + (node["profile"].upper()+"_" if node.get("profile") else "")
+        base, key = os.getenv(prefix+"BASE_URL"), os.getenv(prefix+"API_KEY", "")
+        require(base or (key and not node.get("profile")), "请设置 "+prefix+"BASE_URL 和对应 API_KEY")
+        base = base or "https://api.openai.com/v1"
     else:
-        messages = [{"role": "user", "content": node["prompt"].replace("{{data}}", text)}]
+        base, key = config["base"], config["secret"]
+    if messages is None:
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        if node["type"] == "skill":
+            messages = [{"role": "system", "content": node["instructions"]},
+                        {"role": "user", "content": text}]
+        else:
+            messages = [{"role": "user", "content": node["prompt"].replace("{{data}}", text)}]
     body = {"model": node["model"], "messages": messages}
+    if "temperature" in node:
+        body["temperature"] = node["temperature"]
+    if "maxTokens" in node:
+        body["max_tokens"] = node["maxTokens"]
+    if node.get("tools"):
+        body["tools"] = [dict(type="function", function=dict(name=t["name"], description=t["description"],
+                         parameters=dict(type="object", properties=dict(data={}), required=["data"])))
+                         for t in node["tools"]]
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
     req = Request(base.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
-    with urlopen(req, timeout=60) as response:
-        content = json.load(response)["choices"][0]["message"]["content"]
+    with build_opener(NoRedirect).open(req, timeout=60) as response:
+        message = json.loads(response.read(4194304))["choices"][0]["message"]
+    if node.get("tools"):
+        return message
+    content = message["content"]
     require(isinstance(content, str), "Expected a text response")
     return content
 
 
-def evaluate(node, data, inputs):
+class Context:
+    hosted = isolated = False
+
+    def __init__(self, flow, profile=None):
+        self.limits = limits(flow)
+        self.profile = profile
+        self.usage = defaultdict(int)
+        self.lock = threading.Lock()
+        self.events = []
+
+    def step(self, path, kind, run, cost=None):
+        cost = cost or {"steps": 1}
+        with self.lock:
+            for key, value in cost.items():
+                require(self.usage[key]+value <= self.limits[key], f"{key} 超出运行预算")
+            for key, value in cost.items():
+                self.usage[key] += value
+        result = run()
+        if "/" in path:
+            self.events.append(dict(id=path, type=kind))
+        return result
+
+
+def model(node, data, ctx, path):
+    config = ctx.profile(node["profile"]) if node.get("profile") and ctx.profile else None
+    tools = {t["name"]: t for t in node.get("tools", [])}
+    messages = None
+    if tools:
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        messages = [dict(role="user", content=node["prompt"].replace("{{data}}", text))]
+    for index in range(8):
+        request = dict(node, maxTokens=node.get("maxTokens", 2048))
+        response, _ = ctx.step(f"{path}/model{index}", "request",
+                               lambda: (chat(request, data, config, messages), "out"),
+                               dict(models=1, tokens=request["maxTokens"]))
+        if not tools:
+            return response
+        if not response.get("tool_calls"):
+            require(isinstance(response.get("content"), str), "模型未返回文本")
+            return response["content"]
+        messages.append(response)
+        for j, call in enumerate(response["tool_calls"]):
+            name = call["function"]["name"]
+            require(name in tools, "模型请求了未授权的技能")
+            arg = json.loads(call["function"]["arguments"])["data"]
+            key = f"{path}/tool{index}-{j}-{name}"
+            output, _ = ctx.step(key, "tool", lambda: (execute(tools[name], arg, ctx, key+"/")["output"], "out"),
+                                 dict(tools=1))
+            messages.append(dict(role="tool", tool_call_id=call["id"], content=json.dumps(output, ensure_ascii=False)))
+    raise ValueError("模型调用达到 8 轮上限")
+
+
+def evaluate(node, data, inputs, ctx, path):
     kind = node["type"]
     if kind == "python":
-        return script(data, inputs, node), "out"
+        return script(data, inputs, node, ctx.isolated), "out"
+    if kind == "iterate":
+        for j in range(1, node["rounds"]+1):
+            args = dict(inputs, round=j)
+            def iteration():
+                value = script(data, args, dict(type="python", code=node["code"]), ctx.isolated)
+                stop = script(value, args, dict(type="condition", expression=node["until"]), ctx.isolated)
+                return value, "stop" if stop else "more"
+            data, port = ctx.step(f"{path}/round{j}", "round", iteration)
+            if port == "stop":
+                return data, "out"
+        raise ValueError("达到轮次上限，停止条件仍未满足")
     if kind == "condition":
-        return data, "true" if script(data, inputs, node) else "false"
+        return data, "true" if script(data, inputs, node, ctx.isolated) else "false"
     if kind == "branch":
-        key = str(script(data, inputs, node))
+        key = str(script(data, inputs, node, ctx.isolated))
         return data, key if key in node["cases"] else "default"
     if kind == "llm" or (kind == "skill" and "instructions" in node):
-        return chat(node, data), "out"
+        return model(node, data, ctx, path), "out"
     if kind == "skill":
-        return execute(node["workflow"], data)["output"], "out"
+        return execute(node["workflow"], data, ctx, path+"/")["output"], "out"
+    if kind in HOSTED:
+        return ctx.service(path, node, data), "out"
     return data, "out"
 
 
-def execute(flow, value):
-    sorter, incoming = validate(flow)
+def mapped(edges, inputs):
+    if not edges[0].get("mapping"):
+        return next(iter(inputs.values())) if len(inputs) == 1 else inputs
+    obj = {}
+    for edge in edges:
+        for dest, source in edge["mapping"].items():
+            x = inputs[edge["source"]]
+            for p in [] if source == "$" else source.split("."):
+                if isinstance(x, list) and p.isdigit() and int(p) < len(x):
+                    x = x[int(p)]
+                elif isinstance(x, dict) and p in x:
+                    x = x[p]
+                else:
+                    raise ValueError(f"{edge['source']}: 缺少字段 {source}")
+            obj[dest] = x
+    return obj
+
+
+def execute(flow, value, ctx=None, prefix=""):
+    ctx = ctx or Context(flow)
+    sorter, incoming = validate(flow, hosted=ctx.hosted)
     nodes = {n["id"]: n for n in flow["nodes"]}
     results, ports, running, trace = {}, {}, {}, []
     origin = time.monotonic()
@@ -164,11 +336,14 @@ def execute(flow, value):
     def elapsed():
         return round((time.monotonic() - origin) * 1000, 2)
 
-    def run(node, inputs):
+    def run(node, edges, inputs):
         start = elapsed()
-        data = value if not inputs else next(iter(inputs.values())) if len(inputs) == 1 else inputs
+        path = prefix + node["id"]
         try:
-            output, port = evaluate(node, data, inputs)
+            def process():
+                data = value if not inputs else mapped(edges, inputs)
+                return evaluate(node, data, inputs, ctx, path)
+            output, port = ctx.step(path, node["type"], process)
             return output, port, start, elapsed()
         except Exception as exc:
             raise ValueError(f"{node['id']}: {exc}") from exc
@@ -176,13 +351,15 @@ def execute(flow, value):
     with ThreadPoolExecutor(max_workers=8) as pool:
         while sorter.is_active():
             for i in sorter.get_ready():
-                inputs = {e["source"]: results[e["source"]] for e in incoming[i]
-                          if ports.get(e["source"]) == e["port"]}
+                edges = [e for e in incoming[i] if ports.get(e["source"]) == e["port"]]
+                inputs = {e["source"]: results[e["source"]] for e in edges}
                 if not inputs and incoming[i]:
+                    if ctx.hosted:
+                        ctx.step(prefix+i, "skipped", lambda: (None, None), {"steps": 0})
                     trace.append(dict(id=i, status="skipped"))
                     sorter.done(i)
                 else:
-                    running[pool.submit(run, nodes[i], inputs)] = i
+                    running[pool.submit(run, nodes[i], edges, inputs)] = i
             if running:
                 for future in wait(running, return_when=FIRST_COMPLETED).done:
                     i = running.pop(future)
@@ -192,7 +369,7 @@ def execute(flow, value):
                     sorter.done(i)
     last = next(i for i, n in nodes.items() if n["type"] == "end")
     require(last in results, "未到达结束节点")
-    return dict(output=results[last], trace=trace, duration=elapsed())
+    return dict(output=results[last], trace=trace, duration=elapsed(), events=ctx.events, usage=dict(ctx.usage))
 
 
 if __name__ == "__main__":

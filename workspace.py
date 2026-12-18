@@ -1,0 +1,506 @@
+"""Private SQLite workspace. All state transitions use short, fenced transactions."""
+import difflib
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import runner
+from runner import require
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(hash PRIMARY KEY, user UNIQUE);
+CREATE TABLE IF NOT EXISTS models(id PRIMARY KEY, user, label, base, model, secret,
+ temperature, maxTokens, preferred);
+CREATE TABLE IF NOT EXISTS shares(model, user, PRIMARY KEY(model,user));
+CREATE TABLE IF NOT EXISTS drafts(name PRIMARY KEY, owner, rev, flow);
+CREATE TABLE IF NOT EXISTS grants(name, user, rights, PRIMARY KEY(name,user));
+CREATE TABLE IF NOT EXISTS versions(name, version, author, created, flow, PRIMARY KEY(name,version));
+CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY, name, actor, version, input, period, due);
+CREATE TABLE IF NOT EXISTS runs(id PRIMARY KEY, name, actor, version, requested, input, key, created,
+ status, usage, lease, expires, output, error, UNIQUE(name,actor,key));
+CREATE TABLE IF NOT EXISTS steps(run, path, kind, state, attempts, updated, output, port, due,
+ note, PRIMARY KEY(run,path));
+CREATE INDEX IF NOT EXISTS pending ON runs(status,expires);
+CREATE INDEX IF NOT EXISTS history ON runs(name,created);
+"""
+RIGHTS = {"view", "edit", "run", "history"}
+LEASE = 90
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def uid():
+    return secrets.token_hex(10)
+
+
+def allow(ok):
+    if not ok:
+        raise PermissionError("无权执行此操作")
+
+
+def redact(x):
+    if isinstance(x, dict):
+        return {k: "***" if re.search(r"password|api.?key|token|secret|authorization|cookie|密码|密钥", k, re.I)
+                else redact(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [redact(v) for v in x]
+    if isinstance(x, str):
+        return re.sub(r"(?i)(bearer +|sk-)[^\s]+", "***", x[:4096])
+    return x
+
+
+def rows(db, sql, *args):
+    return [dict(r) for r in db.execute(sql, args)]
+
+
+def one(db, sql, *args):
+    row = db.execute(sql, args).fetchone()
+    require(row is not None, "记录不存在")
+    return dict(row)
+
+
+def rights(db, name, user):
+    d = db.execute("SELECT owner FROM drafts WHERE name=?", (name,)).fetchone()
+    if d and d[0] == user:
+        return RIGHTS | {"owner"}
+    grant = db.execute("SELECT rights FROM grants WHERE name=? AND user=?", (name, user)).fetchone()
+    return set(json.loads(grant[0])) if grant else set()
+
+
+def version(db, name, number):
+    return json.loads(one(db, "SELECT flow FROM versions WHERE name=? AND version=?", name, number)["flow"])
+
+
+class Workspace:
+    def __init__(self, path, team=False):
+        self.path = Path(path)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path.touch(mode=0o600, exist_ok=True)
+        self.team = team
+        self.services = {}
+        with self.tx() as db:
+            db.executescript(SCHEMA)
+        self.register("sha256", lambda c: require(c == {}, "SHA256 无参数"), lambda user: True,
+                      lambda c, x, key: hashlib.sha256(dump(x).encode()).hexdigest())
+
+    @contextmanager
+    def tx(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            db.close()
+
+    def register(self, name, validate, permitted, call, writes=False):
+        require(name not in self.services, "重复服务")
+        self.services[name] = (validate, permitted, call, writes)
+
+    def issue(self, user):
+        require(re.fullmatch(r"[\w.-]{1,64}", user), "用户名无效")
+        token = secrets.token_urlsafe(32)
+        with self.tx() as db:
+            db.execute("INSERT OR REPLACE INTO users VALUES(?,?)", (hashlib.sha256(token.encode()).hexdigest(), user))
+        return token
+
+    def authenticate(self, token):
+        if not self.team:
+            return "local"
+        with self.tx() as db:
+            r = db.execute("SELECT user FROM users WHERE hash=?", (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+            allow(r)
+            return r[0]
+
+    def profile(self, user, ident, db=None):
+        if db is None:
+            with self.tx() as conn:
+                return self.profile(user, ident, conn)
+        row = db.execute("""SELECT * FROM models WHERE id=? AND
+                          (user=? OR id IN (SELECT model FROM shares WHERE user=?))""", (ident,user,user)).fetchone()
+        allow(row)
+        return dict(row)
+
+    def check(self, flow, user, db=None):
+        for n in flow["nodes"]:
+            if n["type"] == "business":
+                require(n["service"] in self.services, "服务未注册")
+                validate, permitted, _, _ = self.services[n["service"]]
+                allow(permitted(user))
+                validate(n.get("config", {}))
+            if n["type"] == "llm" or (n["type"] == "skill" and "instructions" in n):
+                if n.get("profile"):
+                    config = self.profile(user, n["profile"], db)
+                    allow(config["user"] == user or config["model"] == n["model"])
+                elif self.team:
+                    raise PermissionError("团队模式必须选择本人的模型配置")
+            if n["type"] == "skill" and "workflow" in n:
+                self.check(n["workflow"], user, db)
+            if n["type"] == "llm":
+                for tool in n.get("tools", []):
+                    self.check(tool, user, db)
+
+    def preview(self, user, flow, value):
+        runner.validate(flow)
+        self.check(flow, user)
+        ctx = runner.Context(flow, lambda i: self.profile(user, i))
+        ctx.isolated = self.team
+        return runner.execute(flow, value, ctx)
+
+    def debug(self, user, node, value, inputs=None):
+        n = dict(node, id="debug")
+        require(n["type"] not in runner.HOSTED, "托管节点请发布后测试")
+        if n["type"] in ("start", "end", "parallel"):
+            return dict(output=value, port="out")
+        ports = {"condition": ["true", "false"], "branch": [*n.get("cases", []), "default"]}.get(n["type"], ["out"])
+        flow = dict(name="debug", description="test", nodes=[dict(id="a", type="start"), n, dict(id="b", type="end")],
+                    edges=[dict(source="a", port="out", target="debug")] +
+                          [dict(source="debug", port=p, target="b") for p in ports])
+        require(inputs is None or isinstance(inputs,dict), "inputs 需要 JSON 对象")
+        runner.validate(flow,debug_inputs=inputs or {})
+        self.check(flow, user)
+        ctx = runner.Context(flow, lambda i: self.profile(user, i))
+        ctx.isolated = self.team
+        output, port = runner.evaluate(n, value, inputs or {}, ctx, "debug")
+        return dict(output=output, port=port, events=ctx.events)
+
+    def model_api(self, user, action, b):
+        if action in ("modelTest", "suggest"):
+            config = self.profile(user, b["id"])
+            task = action == "suggest"
+            prompt = ("Return only JSON with a nodes array. Each item must have type python, label, code. "
+                      "Use data as input and assign result. No imports or external access. Task: "+b["task"]) if task else "Reply OK."
+            reply = runner.chat(dict(type="llm", model=config["model"], prompt=prompt,
+                                     temperature=config["temperature"], maxTokens=2048 if task else 16), "", config)
+            if not task:
+                return dict(ok=bool(reply.strip()))
+            proposal = json.loads(reply)["nodes"]
+            require(1 <= len(proposal) <= 8, "建议需含 1 至 8 个节点")
+            nodes = []
+            for n in proposal:
+                require(n["type"] == "python", "不支持的建议类型")
+                compile(n["code"], "suggestion", "exec")
+                nodes.append(dict(type="python", label=str(n["label"]), code=n["code"]))
+            return dict(nodes=nodes)
+        with self.tx() as db:
+            if action == "modelSave":
+                base = b["base"].strip().rstrip("/")
+                url = urlsplit(base)
+                require(url.hostname and not (url.username or url.password or url.query or url.fragment)
+                        and not re.search(r"[\s\\@]", base)
+                        and (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("localhost","127.0.0.1","::1"))),
+                        "使用 HTTPS 或本机 HTTP 地址，不能包含凭据、查询参数和片段")
+                if self.team and user != "admin":
+                    allow(db.execute("SELECT 1 FROM models WHERE user='admin' AND base=?", (base,)).fetchone())
+                label, model = b["label"].strip(), b["model"].strip()
+                secret = b.get("secret","").strip()
+                require(re.fullmatch(r"[!-~]*", secret), "密钥不能包含空格、换行或非 ASCII 字符")
+                temp, tokens = b.get("temperature", 0.7), b.get("maxTokens", 2048)
+                require(label and model and 0 <= temp <= 2 and type(tokens) is int and 1 <= tokens <= 65536,
+                        "请检查配置名称、模型 ID、温度和最大输出")
+                ident = uid()
+                preferred = b.get("default") or not db.execute("SELECT 1 FROM models WHERE user=?", (user,)).fetchone()
+                if preferred:
+                    db.execute("UPDATE models SET preferred=0 WHERE user=?", (user,))
+                db.execute("INSERT INTO models VALUES(?,?,?,?,?,?,?,?,?)",
+                           (ident, user, label, base, model, secret, temp, tokens, int(preferred)))
+                return dict(id=ident)
+            if action in ("modelDefault", "modelDelete","modelGrant"):
+                allow(self.profile(user, b["id"], db)["user"] == user)
+                if action == "modelDelete":
+                    db.execute("DELETE FROM models WHERE id=?", (b["id"],))
+                    db.execute("DELETE FROM shares WHERE model=?", (b["id"],))
+                elif action == "modelGrant":
+                    allow(self.team and user != b["user"])
+                    one(db,"SELECT user FROM users WHERE user=?",b["user"])
+                    require(type(b["enabled"]) is bool, "授权状态无效")
+                    sql = "INSERT OR IGNORE INTO shares VALUES(?,?)" if b["enabled"] else "DELETE FROM shares WHERE model=? AND user=?"
+                    db.execute(sql, (b["id"],b["user"]))
+                else:
+                    db.execute("UPDATE models SET preferred=id=? WHERE user=?", (b["id"], user))
+            models = rows(db, """SELECT id,label,base,model,temperature,maxTokens,user AS owner,
+                          preferred AND user=? AS preferred,secret!='' AS keyed FROM models
+                          WHERE user=? OR id IN (SELECT model FROM shares WHERE user=?)
+                          ORDER BY preferred DESC,rowid DESC""", user,user,user)
+            for model in models:
+                if model["owner"] == user:
+                    model["shared"] = [r[0] for r in db.execute("SELECT user FROM shares WHERE model=?", (model["id"],))]
+            return dict(models=models)
+
+    def api(self, user, action, b):
+        if action in ("models","modelSave","modelDelete","modelTest","modelDefault","modelGrant","suggest"):
+            return self.model_api(user, action, b)
+        if action == "debug":
+            return self.debug(user, b["node"], b["input"], b.get("inputs"))
+        if action == "debugVersion":
+            with self.tx() as db:
+                allow({"view","run"} <= rights(db,b["name"],user))
+                flow = version(db,b["name"],b["version"])
+                node = next((n for n in flow["nodes"] if n["id"] == b["node"]),None)
+                require(node is not None,"节点不存在")
+            return self.debug(user,node,b["input"],b.get("inputs"))
+        if action == "inspect":
+            runner.validate(b["flow"], hosted=True)
+            self.check(b["flow"], user)
+            return dict(ok=True)
+        with self.tx() as db:
+            if action == "list":
+                return dict(user=user, team=self.team,
+                            services=[k for k,v in self.services.items() if v[1](user)],
+                            flows=[dict(r, rights=sorted(rights(db,r["name"],user)))
+                                   for r in rows(db,"SELECT name,owner,rev FROM drafts")
+                                   if rights(db,r["name"],user)])
+            name = b["name"]
+            require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) and len(name)<=64, "工作流名称无效")
+            perms = rights(db, name, user)
+            if action == "save" and not db.execute("SELECT 1 FROM drafts WHERE name=?", (name,)).fetchone():
+                require(b["rev"] == 0 and b["flow"]["name"] == name, "请检查草稿名称和版本")
+                db.execute("INSERT INTO drafts VALUES(?,?,1,?)", (name,user,dump(b["flow"])))
+                return dict(rev=1)
+            needed = {"read":"view", "diff":"view", "publish":"owner", "restore":"edit", "save":"edit",
+                      "grant":"owner","trigger":"run","schedule":"run","unschedule":"run",
+                      "history":"history","detail":"history","retry":"run","approve":"owner","resolve":"owner"}
+            allow(needed[action] in perms)
+            draft = one(db, "SELECT * FROM drafts WHERE name=?", name)
+            rev = draft["rev"]
+            if action == "grant":
+                require(set(b["rights"]) <= RIGHTS and b["user"] != draft["owner"], "授权参数无效")
+                if self.team:
+                    one(db, "SELECT user FROM users WHERE user=?", b["user"])
+                db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?)", (name,b["user"],dump(b["rights"])))
+                return dict(ok=True)
+            if action == "read":
+                return dict(rev=rev, flow=json.loads(draft["flow"]), rights=sorted(perms),
+                            versions=rows(db, "SELECT version,author,created FROM versions WHERE name=? ORDER BY version DESC", name),
+                            grants=rows(db,"SELECT user,rights FROM grants WHERE name=?",name) if "owner" in perms else [])
+            if action in ("save","restore","publish"):
+                require(b["rev"] == rev, "草稿已更新，请重新载入后合并")
+                if action == "publish":
+                    flow = json.loads(draft["flow"])
+                    runner.validate(flow, hosted=True)
+                    self.check(flow, user, db)
+                    number = db.execute("SELECT count(*) FROM versions WHERE name=?", (name,)).fetchone()[0]+1
+                    db.execute("INSERT INTO versions VALUES(?,?,?,?,?)", (name,number,user,time.time(),draft["flow"]))
+                    return dict(version=number)
+                flow = b["flow"] if action == "save" else version(db,name,b["version"])
+                require(flow["name"] == name, "名称不匹配")
+                db.execute("UPDATE drafts SET flow=?,rev=rev+1 WHERE name=?", (dump(flow),name))
+                return dict(rev=rev+1)
+            if action == "diff":
+                def lines(f):
+                    return json.dumps(f, indent=2, ensure_ascii=False, sort_keys=True).splitlines(True)
+                old = version(db,name,b["version"])
+                newer = version(db,name,b["to"]) if b.get("to") else json.loads(draft["flow"])
+                return dict(diff="".join(difflib.unified_diff(lines(old),lines(newer),"published","target")), flow=old)
+            if action == "history":
+                return dict(runs=rows(db, """SELECT id,actor,version,status,created FROM runs
+                            WHERE name=? ORDER BY created DESC LIMIT 100""", name),
+                            jobs=rows(db,"SELECT id,actor,version,period,due FROM jobs WHERE name=?",name))
+            if action == "trigger":
+                return self.enqueue(db,name,user,b)
+            if action == "schedule":
+                period = b["period"]
+                require(type(period) is int and 10 <= period <= 31536000, "周期至少 10 秒")
+                v = b.get("version",0)
+                self.check(version(db,name,v or self.latest(db,name)), user, db)
+                job = uid()
+                db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)", (job,name,user,v,dump(b["input"]),period,int(time.time())+period))
+                return dict(id=job)
+            if action == "unschedule":
+                job = one(db, "SELECT * FROM jobs WHERE name=? AND id=?",name,b["id"])
+                allow(job["actor"] == user or "owner" in perms)
+                db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+                return dict(ok=True)
+            rid = b["id"]
+            run = one(db,"SELECT * FROM runs WHERE name=? AND id=?",name,rid)
+            if action == "detail":
+                steps = rows(db,"SELECT * FROM steps WHERE run=? ORDER BY rowid",rid)
+                for s in steps:
+                    s["output"] = json.loads(s["output"]) if s["output"] else None
+                for k in ("output","input","usage"):
+                    run[k] = json.loads(run[k]) if run[k] else None
+                del run["lease"]
+                usage = run.pop("usage")
+                return dict(redact(dict(run,steps=steps)),usage=usage)
+            if action == "retry":
+                allow(user == run["actor"] or "owner" in perms)
+                require(run["status"] == "failed", "仅能续跑已明确失败的任务")
+                db.execute("UPDATE runs SET status='queued' WHERE id=?", (rid,))
+                return dict(ok=True)
+            step = one(db, "SELECT * FROM steps WHERE run=? AND path=?",rid,b["node"])
+            if action == "approve":
+                require(step["kind"] == "approval" and type(b["accept"]) is bool, "无效审批")
+                state = "ok" if b["accept"] else "rejected"
+                if step["state"] == state:
+                    return dict(ok=True)
+                require(run["status"] == "waiting" and step["state"] == "waiting", "审批状态已改变")
+                output = step["output"]
+            else:
+                require(run["status"] == step["state"] == "unknown", "请先核实外部写入")
+                require(b["decision"] in ("done","absent"), "请确认写入结果")
+                state = "ok" if b["decision"] == "done" else "failed"
+                output = dump(b["output"]) if state == "ok" else None
+            port = "out"
+            if state == "ok" and step["kind"] in ("condition","branch","round"):
+                port = b.get("port")
+                require(isinstance(port,str) and port, "请同时核实所选输出端口")
+            db.execute("UPDATE steps SET state=?,output=?,port=?,updated=?,note=? WHERE run=? AND path=?",
+                       (state,output,port,time.time(),user+" / "+action+" / "+state,rid,b["node"]))
+            self.transition(db,rid,"queued")
+            return dict(ok=True)
+
+    def latest(self, db, name):
+        v = db.execute("SELECT max(version) FROM versions WHERE name=?", (name,)).fetchone()[0]
+        require(v, "请先发布版本")
+        return v
+
+    def enqueue(self, db, name, user, b):
+        key, value, requested = b["key"], dump(b["input"]), b.get("version",0)
+        require(isinstance(key,str) and key.strip() and len(key)<=160 and type(requested) is int, "触发标识或版本无效")
+        old = db.execute("SELECT * FROM runs WHERE name=? AND actor=? AND key=?", (name,user,key)).fetchone()
+        if old:
+            require(old["input"] == value and old["requested"] == requested, "同一标识参数冲突")
+            return dict(id=old["id"], version=old["version"], reused=True)
+        v = requested or self.latest(db,name)
+        self.check(version(db,name,v), user, db)
+        rid = uid()
+        db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,'queued','{}',NULL,0,NULL,NULL)",
+                   (rid,name,user,v,requested,value,key,time.time()))
+        return dict(id=rid,version=v,reused=False)
+
+    def transition(self, db, rid, fallback, error=None, result=None):
+        states = {r[0] for r in db.execute("SELECT state FROM steps WHERE run=?", (rid,))}
+        status = next((s for s in ("unknown","rejected","waiting") if s in states),fallback)
+        db.execute("UPDATE runs SET status=?,lease=NULL,expires=0,error=?,output=? WHERE id=?",
+                   (status,error if status in ("failed","unknown") else None,result,rid))
+
+    def claim(self):
+        now = time.time()
+        with self.tx() as db:
+            for job in rows(db,"SELECT * FROM jobs WHERE due<=?",now):
+                try:
+                    allow("run" in rights(db,job["name"],job["actor"]))
+                    self.enqueue(db,job["name"],job["actor"],dict(key=f"timer/{job['id']}/{job['due']}",
+                                 version=job["version"],input=json.loads(job["input"])))
+                except (PermissionError, ValueError):
+                    db.execute("UPDATE jobs SET due=NULL WHERE id=?", (job["id"],))
+                    continue
+                db.execute("UPDATE jobs SET due=? WHERE id=?", (int(now)+job["period"],job["id"]))
+            for row in rows(db,"SELECT id FROM runs WHERE status='running' AND expires<=?",now):
+                rid = row["id"]
+                db.execute("""UPDATE steps SET state=CASE WHEN kind IN ('write','request')
+                              OR (? AND kind IN ('python','condition','branch','round')) THEN 'unknown'
+                              ELSE 'failed' END WHERE run=? AND state='running'""", (not self.team,rid))
+                self.transition(db,rid,"queued","租约过期，需核对外部调用")
+            db.execute("""UPDATE steps SET state='ok' WHERE state='waiting' AND kind='wait' AND due<=?
+                        AND run IN (SELECT id FROM runs WHERE status='waiting')""",(now,))
+            db.execute("""UPDATE runs SET status='queued' WHERE status='waiting' AND NOT EXISTS
+                        (SELECT 1 FROM steps WHERE run=runs.id AND state='waiting')""")
+            run = db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            if not run:
+                return None
+            lease = uid()
+            db.execute("UPDATE runs SET status='running', lease=?, expires=? WHERE id=?", (lease,now+LEASE,run["id"]))
+            return dict(run), lease, version(db,run["name"],run["version"])
+
+    def work(self):
+        claim = self.claim()
+        if not claim:
+            return False
+        run, lease, flow = claim
+        ctx = Durable(self,run,lease,flow)
+        stop = threading.Event()
+        def renew():
+            while not stop.wait(LEASE/3):
+                with self.tx() as db:
+                    if not db.execute("UPDATE runs SET expires=? WHERE id=? AND lease=? AND expires>?",
+                                      (time.time()+LEASE,run["id"],lease,time.time())).rowcount:
+                        return
+        heartbeat = threading.Thread(target=renew, daemon=True)
+        heartbeat.start()
+        output, error = None, None
+        try:
+            self.check(flow,run["actor"])
+            output = dump(runner.execute(flow,json.loads(run["input"]),ctx)["output"])
+        except Exception as exc:
+            error = type(exc).__name__ if self.team else str(exc)[:500] or type(exc).__name__
+        finally:
+            stop.set()
+        with self.tx() as db:
+            if ctx.live(db):
+                self.transition(db,run["id"],"failed" if error else "ok",error,output)
+        return True
+
+
+class Durable(runner.Context):
+    hosted = True
+
+    def __init__(self, store, run, lease, flow):
+        self.store, self.run, self.lease = store, run, lease
+        self.rid, self.user = run["id"], run["actor"]
+        self.isolated = store.team
+        super().__init__(flow,lambda i: store.profile(self.user,i))
+
+    def live(self, db):
+        return db.execute("SELECT 1 FROM runs WHERE id=? AND lease=? AND expires>?",
+                          (self.rid,self.lease,time.time())).fetchone()
+
+    def update(self, db, path, state, output=None, port=None, due=None, note=None):
+        require(self.live(db), "租约已过期")
+        db.execute("""UPDATE steps SET state=?,updated=?,output=?,port=?,due=?,note=?
+                      WHERE run=? AND path=?""", (state,time.time(),dump(output),port,due,note,self.rid,path))
+
+    def step(self, path, kind, run, cost=None):
+        with self.store.tx() as db:
+            require(self.live(db), "租约已过期")
+            allow("run" in rights(db,self.run["name"],self.user))
+            old = db.execute("SELECT * FROM steps WHERE run=? AND path=?", (self.rid,path)).fetchone()
+            if old and old["state"] == "ok":
+                return json.loads(old["output"]), old["port"]
+            require(not old or old["state"] == "failed", "等待恢复")
+            usage = json.loads(one(db,"SELECT usage FROM runs WHERE id=?",self.rid)["usage"])
+            for k,v in (cost or dict(steps=1)).items():
+                usage[k] = usage.get(k,0)+v
+                require(usage[k] <= self.limits[k], f"{k} 超出运行预算")
+            db.execute("UPDATE runs SET usage=? WHERE id=?", (dump(usage),self.rid))
+            db.execute("""INSERT INTO steps VALUES(?,?,?,'running',1,?,NULL,NULL,NULL,NULL)
+                          ON CONFLICT(run,path) DO UPDATE SET state='running',attempts=attempts+1,updated=excluded.updated""",
+                       (self.rid,path,kind,time.time()))
+        try:
+            value, port = run()
+            with self.store.tx() as db:
+                self.update(db,path,"ok",value,port)
+            return value, port
+        except Exception as exc:
+            with self.store.tx() as db:
+                if self.live(db):
+                    current = one(db,"SELECT state FROM steps WHERE run=? AND path=?",self.rid,path)
+                    if current["state"] == "running":
+                        self.update(db,path,"unknown" if kind in ("write","request") else "failed",
+                                    note=type(exc).__name__)
+            raise
+
+    def service(self, path, node, data):
+        if node["type"] == "business":
+            validate, allowed, call, writes = self.store.services[node["service"]]
+            allow(allowed(self.user))
+            config = node.get("config", {})
+            validate(config)
+            def invoke():
+                return call(config,data,self.rid+"/"+path), "out"
+            return self.step(path+"/call","write" if writes else "read",invoke,dict(tools=1))[0]
+        due = time.time()+node["seconds"] if node["type"] == "wait" else None
+        with self.store.tx() as db:
+            self.update(db,path,"waiting",data,"out",due,node.get("message"))
+        raise ValueError("等待恢复")

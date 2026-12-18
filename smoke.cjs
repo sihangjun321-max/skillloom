@@ -7,9 +7,9 @@ async function test(page) {
   page.setDefaultTimeout(7000);
   page.on('pageerror', e => errors.push(e.message));
   page.on('dialog', dialog => dialog.accept());
-  await page.goto('http://127.0.0.1:8765/');
+  await page.goto(process.env.STUDIO_URL || 'http://127.0.0.1:8765/');
   await page.waitForSelector('.node');
-  assert.equal(await page.locator('.palette').count(), 8);
+  assert.equal(await page.locator('.palette').count(), 12);
   assert.equal(await page.locator('.node').count(), 6);
   assert(await page.isDisabled('#export'));
   if (process.env.SCREENSHOT) await page.screenshot({path: process.env.SCREENSHOT});
@@ -68,6 +68,55 @@ async function test(page) {
   }
   assert.deepEqual(errors, []);
   console.log('Editor smoke test passed');
+  if (process.env.TEST_MODEL_URL) {
+    await page.click('#models');
+    await page.fill('#label', 'Smoke local');
+    await page.fill('#base', process.env.TEST_MODEL_URL);
+    await page.fill('#model', process.env.TEST_MODEL_ID || 'tiny');
+    await page.fill('#secret', 'smoke-only-key');
+    await page.fill('#temp', '0');
+    await page.fill('#tokens', '32');
+    await page.click('#saveModel');
+    await page.waitForSelector('#message:text("配置已保存")');
+    await page.click('#test0');
+    await page.waitForSelector('#message:text("连接成功")');
+    if (process.env.MODEL_SCREENSHOT) await page.screenshot({path: process.env.MODEL_SCREENSHOT});
+    await page.click('#closeDesk');
+    await page.click('#files');await page.click('#new');
+    await page.fill('[data-field=name]', 'smoke-'+Date.now());
+    await page.fill('[data-field=description]', 'Answer a question');
+    await page.fill('[data-field=input]', '"What is the capital of France?"');
+    await page.click('[title="LLM 模型"]');
+    assert.equal(await page.inputValue('[data-field=model]'), process.env.TEST_MODEL_ID || 'tiny');
+    await page.fill('[data-field=prompt]', '{{data}}');
+    await page.click('#debug');await page.click('#probe');
+    await page.waitForSelector('#result pre');
+    console.log('LLM debug', await page.innerText('#result pre'));
+    await page.click('#closeDesk');
+    await page.click('[data-id=start] .out');await page.click('[data-id^=llm] .in');
+    await page.click('[data-id^=llm] .out');await page.click('[data-id=end] .in');
+    const result=await run();
+    assert(result.length);
+    console.log('LLM workflow',result);
+    const [zip]=await Promise.all([page.waitForEvent('download'),page.click('#export')]);
+    if (process.env.MODEL_ZIP) await zip.saveAs(process.env.MODEL_ZIP);
+    assert(!(await page.evaluate(()=>JSON.stringify(localStorage))).includes('smoke-only-key'));
+    await page.click('#workspace');
+    await page.click('#persist');await page.waitForSelector('#message:text("草稿已保存")');
+    await page.click('#publish');await page.waitForSelector('#message:text("已发布")');
+    await page.click('#tab1');await page.click('#submitRun');
+    await page.waitForSelector('#message:text("已提交运行")');
+    await page.click('#submitRun');
+    await page.waitForSelector('#message:text("复用已有运行")');
+    await page.click('#tab2');await page.click('#run0');
+    for(let i=0;i<15 && !await page.locator('#deskBody strong:text("成功")').count();i++){
+      await page.waitForTimeout(300);await page.click('#again');
+    }
+    assert.match(await page.innerText('#deskBody'),/成功/);
+    await page.click('#closeDesk');
+    assert.deepEqual(errors, []);
+    console.log('Model and workspace smoke tests passed');
+  }
 }
 
 (async () => {

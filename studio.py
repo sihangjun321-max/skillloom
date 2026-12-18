@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import secrets
 import threading
 import webbrowser
@@ -12,6 +13,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import runner
+from workspace import Workspace
 
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +21,7 @@ SECRET = secrets.token_bytes(32)
 BUSY = threading.Lock()
 LIMIT = 4 * 1024 * 1024
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+         "/workspace.js": ("workspace.js", "text/javascript"),
          "/style.css": ("style.css", "text/css"), "/demo.json": ("demo.json", "application/json")}
 
 
@@ -30,8 +33,8 @@ def signature(flow):
     return hmac.new(SECRET, encode(flow), hashlib.sha256).hexdigest()
 
 
-def verify(flow, value):
-    result = runner.execute(flow, value)
+def verify(flow, value, store=None, user="local"):
+    result = store.preview(user,flow,value) if store else runner.execute(flow, value)
     return dict(result, proof=signature(flow))
 
 
@@ -39,6 +42,16 @@ def package(flow, proof):
     if not hmac.compare_digest(signature(flow), proof):
         raise ValueError("流程未验证或已更改，请重新运行")
     name = flow["name"]
+    profiles = set()
+    def scan(graph):
+        for node in graph["nodes"]:
+            if node.get("profile"):
+                profiles.add(node["profile"])
+            if node.get("workflow"):
+                scan(node["workflow"])
+            for tool in node.get("tools", []):
+                scan(tool)
+    scan(flow)
     description = json.dumps(flow["description"], ensure_ascii=False)
     instructions = f"""---
 name: {json.dumps(name)}
@@ -59,6 +72,9 @@ error, report the failing node and stderr. Do not silently retry side effects.
 For LLM nodes, use SKILLLOOM_BASE_URL (OpenAI-compatible, including /v1)
 and SKILLLOOM_API_KEY from the environment. Never place keys in the workflow.
 """
+    for profile in sorted(profiles):
+        prefix = "SKILLLOOM_" + profile.upper()
+        instructions += f"\nFor profile {profile}, set {prefix}_BASE_URL and if needed {prefix}_API_KEY.\n"
     buf = io.BytesIO()
     with ZipFile(buf, "w", ZIP_DEFLATED) as z:
         z.writestr(f"{name}/SKILL.md", instructions)
@@ -93,16 +109,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
 
     def do_GET(self):
+        if self.allowed() and self.path == "/session":
+            return self.send(200, encode(dict(team=self.server.store.team)))
         if not self.allowed() or self.path not in FILES:
             return self.send(404, b"{}")
         filename, mime = FILES[self.path]
         self.send(200, (ROOT / "web" / filename).read_bytes(), mime + "; charset=utf-8")
 
     def do_POST(self):
-        if (not self.allowed() or self.headers.get("Origin") != "http://" + self.headers["Host"]
+        store = getattr(self.server, "store", None)
+        bearer = self.headers.get("Authorization","")
+        cli = store and store.team and bearer.startswith("Bearer ") and not self.headers.get("Origin")
+        if (not self.allowed() or (not cli and self.headers.get("Origin") != "http://" + self.headers["Host"])
                 or self.headers.get("X-Skillloom") != "1"):
             return self.send(403, b"{}")
         try:
+            user = store.authenticate(bearer.removeprefix("Bearer ")) if store else "local"
             size = int(self.headers.get("Content-Length", -1))
             if not 0 < size <= LIMIT:
                 raise ValueError("请求大小不能超过 4 MiB")
@@ -110,11 +132,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/unpack":
                 return self.send(200, encode(unpack(raw)))
             body = json.loads(raw)
+            if self.path.startswith("/api/") and store:
+                return self.send(200, encode(store.api(user,self.path[5:],body)))
             if self.path == "/run":
                 if not BUSY.acquire(blocking=False):
                     return self.send(409, encode({"error": "已有工作流正在运行"}))
                 try:
-                    data = encode(verify(body["flow"], body["input"]))
+                    data = encode(verify(body["flow"],body["input"],store,user))
                 finally:
                     BUSY.release()
                 return self.send(200, data)
@@ -123,16 +147,40 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, b"{}")
         except (BrokenPipeError, ConnectionResetError):
             return
+        except PermissionError as exc:
+            self.send(403, encode({"error": str(exc)}))
         except Exception as exc:
             self.send(400, encode({"error": str(exc) or type(exc).__name__}))
+
+
+def worker(store, stop):
+    while not stop.is_set():
+        try:
+            if store.work():
+                continue
+        except Exception:
+            logging.exception("Workspace worker error")
+        stop.wait(1)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--team", action="store_true", help="Require per-user bearer tokens and sandbox scripts")
+    parser.add_argument("--issue-user", help="Create or rotate a team user's token, then exit")
+    parser.add_argument("--data-dir", type=Path, default=Path.home()/".skillloom")
     args = parser.parse_args()
+    store = Workspace(args.data_dir/("team.sqlite" if args.team else "local.sqlite"), args.team)
+    if args.issue_user:
+        if not args.team:
+            parser.error("--issue-user requires --team")
+        print(store.issue(args.issue_user))
+        raise SystemExit
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.store = store
+        stop = threading.Event()
+        threading.Thread(target=worker,args=(store,stop),daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"Skillloom  {url}  ·  Ctrl+C to stop", flush=True)
         if not args.no_browser:
@@ -141,3 +189,5 @@ if __name__ == "__main__":
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            stop.set()

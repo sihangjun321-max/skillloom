@@ -26,13 +26,15 @@
     </div>
     <span id="saved"></span>
     <div class="spacer"></div>
+    <button id="models" title="模型设置"><i data-i="llm"></i><span>模型设置</span></button>
+    <button id="workspace" title="工作区"><i data-i="workflow"></i><span>工作区</span></button>
     <button id="help" title="使用说明" aria-label="使用说明"><i data-i="help"></i></button>
     <button class="outline" id="run"><i data-i="play"></i>运行验证</button>
     <button class="primary" id="export" disabled title="运行成功后可导出"><i data-i="box"></i>导出 Skill</button>
   </header>
   <main>
     <aside id="library">
-      <h2>节点库 <span>8</span></h2>
+      <h2>节点库 <span>12</span></h2>
       <label class="search"><i data-i="search"></i><input id="search" placeholder="搜索节点" aria-label="搜索节点"></label>
       <div id="types"></div>
       <div class="spacer"></div>
@@ -57,9 +59,22 @@
     </aside>
   </main>
   <input type="file" id="file" accept=".json,.zip" hidden>
+  <dialog id="desk">
+    <div class="row"><h2 id="deskTitle"></h2><div class="spacer"></div><button id="closeDesk" aria-label="关闭">✕</button></div>
+    <nav id="tabs"></nav>
+    <div id="deskBody"></div>
+    <div id="message" role="status"></div>
+  </dialog>
+  <dialog id="login">
+    <h2>登录团队工作区</h2>
+    <label class="field">个人访问令牌<input id="token" type="password" autocomplete="off"></label>
+    <p class="note">令牌仅保留在当前页面内存中，刷新即可退出。</p>
+    <button class="primary" id="signIn">登录</button>
+  </dialog>
   <dialog id="guide">
     <h2>从工作流到 Skill</h2>
-    <p>在左侧添加节点，拖动卡片调整布局。点右侧圆点再点目标的左侧圆点，或直接拖动连线。点击连线可删除。拖动画布平移，滚轮缩放。</p>
+    <p>在左侧添加节点，拖动卡片调整布局。点右侧圆点再点目标的左侧圆点，或直接拖动连线。点击连线可配置字段映射或删除。拖动画布平移，滚轮缩放。</p>
+    <p>在模型设置中连接服务。在工作区保存草稿、发布版本、提交运行并查看历史。审批、等待与业务节点需要在工作区运行。</p>
     <p>开始节点设置名称、说明和 JSON 输入。单路输入为 data，多路汇合时 data 是按上游 ID 组织的对象。inputs 始终是这个对象。</p>
     <p>运行后查看各节点输出。只有通过验证的版本才能导出。解压 ZIP 后，将 JSON 传给 <code>python3 scripts/run.py</code>。也可把 ZIP 导入 Skill 节点复用。</p>
     <p>草稿和测试输入保存在当前浏览器。请先下载 JSON 再切换项目。仅运行可信流程，Python 脚本可访问你的文件和网络。LLM 节点会发送提示词给配置的服务商。</p>
