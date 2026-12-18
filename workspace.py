@@ -112,8 +112,11 @@ class Workspace:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.touch(mode=0o600, exist_ok=True)
         self.team = team
+        self.codex_base = None
+        self.codex_key = secrets.token_hex(32)
         self.archive_key = secrets.token_bytes(32)
         self.services = {}
+        self.commands = {}
         with self.tx() as db:
             db.executescript(SCHEMA)
         self.register("sha256", lambda c: require(c == {}, "SHA256 无参数"), lambda user: True,
@@ -130,8 +133,11 @@ class Workspace:
         finally:
             db.close()
 
-    def register(self, name, validate, permitted, call, writes=False):
+    def register(self, name, validate, permitted, call, writes=False, *, command=None):
         require(name not in self.services, "重复服务")
+        if command is not None:
+            require(isinstance(command,str) and command.strip(),"请提供服务的操作标识")
+            self.commands[name] = proposal.command_key(command)
         self.services[name] = (validate, permitted, call, writes)
 
     def issue(self, user):
@@ -156,7 +162,10 @@ class Workspace:
         row = db.execute("""SELECT * FROM models WHERE id=? AND
                           (user=? OR id IN (SELECT model FROM shares WHERE user=?))""", (ident,user,user)).fetchone()
         allow(row)
-        return dict(row)
+        config = dict(row)
+        if config["base"]==self.codex_base and runner.local_codex(config):
+            config["secret"] = self.codex_key
+        return config
 
     def check(self, flow, user, db=None):
         for n in flow["nodes"]:
@@ -263,9 +272,10 @@ class Workspace:
                           WHERE user=? OR id IN (SELECT model FROM shares WHERE user=?)
                           ORDER BY preferred DESC,rowid DESC""", user,user,user)
             for model in models:
+                model["longProposal"] = runner.local_codex(model)
                 if model["owner"] == user:
                     model["shared"] = [r[0] for r in db.execute("SELECT user FROM shares WHERE model=?", (model["id"],))]
-            return dict(models=models)
+            return dict(models=models,codexBase=self.codex_base)
 
     def archive_proof(self,user,flow):
         content = dump([user,dict(flow,name="")]).encode()

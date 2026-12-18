@@ -16,7 +16,7 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 
 TIMEOUT = 30
@@ -498,7 +498,12 @@ def mcp_call(node, cfg, args=None):
                 pass
 
 
-def chat(node, data, config=None, messages=None):
+def local_codex(config):
+    return config["model"]=="codex-local" and bool(re.fullmatch(
+        r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/v1",config["base"]))
+
+
+def chat(node, data, config=None, messages=None, *, proposal=False):
     if config is None:
         prefix = "SKILLLOOM_" + (node["profile"].upper()+"_" if node.get("profile") else "")
         base, key = os.getenv(prefix+"BASE_URL"), os.getenv(prefix+"API_KEY", "")
@@ -525,10 +530,14 @@ def chat(node, data, config=None, messages=None):
                          parameters=dict(type="object", properties=dict(data={}), required=["data"])))
                          for t in node["tools"]]
     headers = {"Content-Type": "application/json"}
+    local = config is not None and local_codex(config) and node["model"]==config["model"]
+    if proposal and local:
+        headers["X-Skillloom-Purpose"] = "skill-proposal"
     if key:
         headers["Authorization"] = "Bearer " + key
     req = Request(base.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
-    with build_opener(NoRedirect).open(req, timeout=60) as response:
+    opener = build_opener(NoRedirect, ProxyHandler({})) if local else build_opener(NoRedirect)
+    with opener.open(req, timeout=315 if proposal and local else 60) as response:
         message = json.loads(response.read(4194304))["choices"][0]["message"]
     if node.get("tools"):
         return message

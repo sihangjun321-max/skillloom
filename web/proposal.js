@@ -110,6 +110,7 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
     (profiles.length?'':'<p class="notice">尚未配置模型。可先体验工单示例，或在顶部「模型设置」中保存兼容接口。</p>')+
     '<p class="note">系统会遮盖常见凭据，请再次检查发送内容。ZIP 只读取 workflow.json，不调用模型。</p>'+
     '<div id="safePreview"></div><div class="bar"><button id="generate" class="primary" disabled>生成工作流提案</button>'+
+    '<button id="stopWaiting" class="outline" hidden>停止等待</button>'+
     '<span class="muted" id="sendHint">先检查正文。生成不会运行节点。</span></div></div><div id="proposalReport"></div></div>');
   const root=$('conversion');
   let generation=0, safe=null, result;
@@ -122,7 +123,7 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
         const done=await callback();
         if(ticket===generation && root.isConnected) {message();if(done) done();}
       } catch(e){if(ticket===generation&&root.isConnected) message(e.message,true);}
-      finally {b.disabled=false;}
+      finally {if(ticket===generation || id!=='generate') b.disabled=false;}
     };
   };
   function invalidate() {
@@ -133,7 +134,9 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
   $('skillSource').oninput=invalidate;
   $('strategy').onchange=()=>{
     invalidate();$('manualPlan').hidden=$('strategy').value!=='review';
-    $('sectionOption').hidden=['offline','review'].includes($('strategy').value);
+    $('sectionOption').hidden=['offline','review'].includes($('strategy').value) ||
+      profiles.some(p=>p.id===$('strategy').value && p.longProposal);
+    if($('sectionOption').hidden) $('sections').checked=false;
   };
   $('strategy').onchange();
   $('sections').onchange=invalidate;
@@ -173,8 +176,37 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
   display('generate',async()=>{
     if(safe===null) throw Error('请重新检查正文');
     const id=$('strategy').value,mode=['review','offline'].includes(id)?id:$('sections').checked?'sections':'model';
-    const p=await api('skill-proposal',{mode,id,source:safe,candidate:mode==='review'?JSON.parse($('manualPlan').value):undefined});
-    return ()=>show(p);
+    const params={mode,id,source:safe,candidate:mode==='review'?JSON.parse($('manualPlan').value):undefined};
+    if(mode!=='model') {
+      const p=await api('skill-proposal',params);
+      return ()=>show(p);
+    }
+    const long=profiles.some(p=>p.id===id && p.longProposal);
+    const stop=$('stopWaiting'), hint=$('sendHint'), previous=hint.textContent;
+    const locked=root.querySelectorAll('#proposalForm :enabled:not(#stopWaiting)');
+    locked.forEach(el=>el.disabled=true);
+    const controller=new AbortController(), start=performance.now();
+    stop.hidden=false;
+    stop.onclick=()=>controller.abort();
+    const tick=()=>{
+      if(!root.isConnected) controller.abort();
+      hint.textContent='已等待 '+Math.floor((performance.now()-start)/1000)+' 秒'+(long?' · 页面最多等待 330 秒':'');
+    };
+    tick();
+    const timer=setInterval(tick,1000);
+    const deadline=long?setTimeout(()=>controller.abort('timeout'),330000):null;
+    try {
+      const p=await api('skill-proposal',params,controller.signal);
+      return ()=>show(p);
+    } catch(e) {
+      if(controller.signal.aborted) throw Error((controller.signal.reason==='timeout'?'页面等待超时（330 秒）':'已停止等待')+
+        '。后台可能仍在生成，原文已保留。');
+      throw e;
+    } finally {
+      clearInterval(timer);clearTimeout(deadline);
+      stop.hidden=true;stop.onclick=null;hint.textContent=previous;
+      locked.forEach(el=>el.disabled=false);
+    }
   });
   function show(p) {
     result=p;
@@ -213,6 +245,7 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
     }
     function select(i) {
       const n=f.nodes[i];
+      const available=p.bindings?.[n.id]??services;
       report.querySelectorAll('[data-index]').forEach(g=>g.classList.toggle('chosen',+g.dataset.index===i));
       const lines=p.sourceMap[n.id];
       highlight(Array.isArray(lines)?lines:[]);
@@ -226,8 +259,9 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
           esc(cited)+'</pre></div></div>':cited?'<pre>'+esc(cited)+'</pre>':'')+
         (n.rules?'<details><summary>完整节点配置</summary><pre>'+esc(pretty(n))+'</pre></details>':
           '<pre>'+esc(pretty(n))+'</pre>')+
-        (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">请选择</option>'+
-        services.map(s=>'<option '+(s===n.service?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label>':'');
+        (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">'+
+        (available.length?'请选择':'暂无匹配的授权服务')+'</option>'+
+        available.map(s=>'<option '+(s===n.service?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label>':'');
       if($('binding')) $('binding').onchange=()=>{
         try {
           const x=JSON.parse(json.value);

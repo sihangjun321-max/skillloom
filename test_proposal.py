@@ -211,6 +211,73 @@ class ProposalTests(unittest.TestCase):
         deps=self.api("skill-proposal-check",**p)["dependencies"]
         self.assertEqual({d["reference"] for d in deps},{"scripts/task-start","scripts/check.py"})
 
+    def test_same_script_distinct_commands_and_authorized_bindings(self):
+        from test_skillloom import graph, start, end
+        commands=["scripts/check.py --trace <trace>"+suffix for suffix in (" --inspect"," --review-json -","")]
+        source="\n".join("操作 \x60python3 "+c+"\x60。" for c in commands)
+        names=["inspect","judge","score"]
+        flow=graph([start,*[(k,"business",dict(reference="scripts/check.py")) for k in names],end],
+                   [("start","inspect"),("inspect","judge"),("judge","score"),("score","end")])
+        positions=dict(start=[1],inspect=[1],judge=[2],score=[3],end=[3])
+        candidate=dict(flow=flow,sourceMap=positions,
+                       dependencies=[dict(reference="python3 "+c,line=i+1) for i,c in enumerate(commands)])
+        p=self.api("skill-proposal",source=source,mode="review",candidate=candidate)
+        self.assertEqual([(d["reference"],d["line"]) for d in p["dependencies"]],list(zip(commands,[1,2,3])))
+        self.assertTrue(p["issues"])
+        with self.assertRaises(ValueError):
+            self.api("skill-proposal-save",**p)
+        calls=[]
+        def handler(name):
+            def run(config,data,key):
+                calls.append(name)
+                return {"score":0} if name=="score" else data
+            return run
+        for name,command in zip(names,commands):
+            self.db.register(name,lambda c:None,lambda u:u=="alice",handler(name),command=command)
+        self.db.register("private",lambda c:None,lambda u:False,handler("private"),command=commands[0])
+        p=self.api("skill-proposal-check",**p)
+        self.assertEqual(p["bindings"],{name:[name] for name in names})
+        for node in flow["nodes"][1:-1]:
+            node["service"]=node["id"]
+        flow["nodes"][1]["reference"]="python3 "+commands[0]
+        flow["nodes"][2]["service"]="score"
+        with self.assertRaisesRegex(ValueError,"操作"):
+            self.api("skill-proposal-save",**p)
+        flow["nodes"][2]["service"]="judge"
+        self.api("skill-proposal-save",**p)
+        self.assertEqual(calls,[])
+        name=flow["name"]
+        self.api("publish",name=name,rev=1)
+        rid=self.api("trigger",name=name,input={},key="abc")["id"]
+        self.db.work()
+        self.assertEqual(self.api("detail",name=name,id=rid)["output"],{"score":0})
+        self.assertEqual(calls,names)
+
+    def test_omitted_command_cannot_be_satisfied_by_same_path(self):
+        p=self.proposal()
+        p["source"]+="\npython3 scripts/calc.py --mode a\npython3 scripts/calc.py --mode b"
+        n=p["flow"]["nodes"][2]
+        n.clear()
+        n.update(id="high",type="business",reference="scripts/calc.py",service="sha256")
+        p["sourceMap"]["high"]=[5]
+        result=self.api("skill-proposal-check",**p)
+        self.assertTrue(any(i["line"]==6 and "--mode b" in i["message"] for i in result["issues"]))
+        with self.assertRaises(ValueError):
+            self.api("skill-proposal-save",**p)
+
+    def test_http_step_does_not_change_script_binding(self):
+        from test_skillloom import graph,start,end
+        url="https://example.org/data"
+        flow=graph([start,("fetch","http",dict(url=url,method="GET")),
+                    ("check","business",dict(reference="scripts/check.py",service="inspect")),end],
+                   [("start","fetch"),("fetch","check"),("check","end")])
+        self.db.register("inspect",lambda c:None,lambda u:True,lambda *args:None,
+                         command="scripts/check.py --inspect")
+        p=self.api("skill-proposal-check",source="GET "+url+"\npython3 scripts/check.py --inspect",
+                   flow=flow,sourceMap=dict(start=[1],fetch=[1],check=[2],end=[2]))
+        self.assertFalse(p["issues"])
+        self.assertEqual(proposal.operations("Review scripts/report.py."),{"scripts/report.py"})
+
     def test_bad_source_map_never_enters_draft(self):
         p=self.proposal()
         p["sourceMap"]["check"]=0

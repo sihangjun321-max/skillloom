@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 from graphlib import TopologicalSorter, CycleError
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import runner
 from runner import require
@@ -20,12 +20,35 @@ REFERENCE = re.compile(r"(?i)(?:[\w./-]*scripts/[\w./-]+\b|[\w./-]+\.(?:py|sh|js
 COMMAND = re.compile(r"""(?:^|\s|\x60)(?:bash|sh|python3?|node|ruby)\s+["']?([\w./-]+/[\w./-]+)\b""")
 
 
-def references(line):
-    commands = set(COMMAND.findall(line))
-    for ref in set(REFERENCE.findall(line)) | commands:
-        if ref not in commands and (ref=="Node.js" or ref.startswith(("path/to/","exact/path/to/"))):
-            continue
-        yield ref
+def command_key(ref):
+    # This is a matching key only. Never run commands taken from a Skill.
+    ref = re.sub(r"^(?:python3?|bash|sh|node|ruby)\s+","",ref.strip(" \t\x60"))
+    return re.sub(r"""^["']?(\S+?)["']?(?=\s|$)""",r"\1",ref).removeprefix("./")
+
+
+def operations(text):
+    refs = set()
+    paths = {m.span(1):m[1] for m in COMMAND.finditer(text)}
+    for match in REFERENCE.finditer(text):
+        path = match[0]
+        if path!="Node.js" and not path.startswith(("path/to/","exact/path/to/")):
+            paths[match.span()] = path
+    for (_,end),path in paths.items():
+        suffix = text[end:]
+        args = re.split(r"[\x60|;；，。！？\n]",suffix,1)[0].lstrip("\"'").strip()
+        # Plain prose after a file name is not a parameter list.
+        if not re.search(r"(?:^|\s)-[a-zA-Z-]",args):
+            args = ""
+        refs.add(command_key((path+" "+args).strip()))
+    return refs
+
+
+def match_operation(ref, options):
+    key = command_key(ref)
+    if key in options:
+        return key
+    matches = [op for op in options if op.split(maxsplit=1)[0]==key]
+    return matches[0] if len(matches)==1 else None
 
 
 def clean(text):
@@ -58,7 +81,8 @@ Only for an explicit URL and operation in the source, use type http with url, me
 body, or type mcp with url, tool, arguments. Use JSON objects with "{{data.field}}" values, no credentials.
 Copy URL and operation exactly and cite both. Never choose a named connection.
 Any other external script, executable skill or service must be a business node with reference copied verbatim
-from the source and config {}. Never fabricate its implementation. Use dependencies:[{"reference":"scripts/a.py",
+from the source and config {}. Different flags on the same script are distinct operations. Cite each complete
+command on its own node with its exact line. Never fabricate its implementation. Use dependencies:[{"reference":"scripts/a.py",
 "line":3}] for external requirements, including unresolved ones. Never silently omit a dependency.
 Keep all actions as a proposed graph only. Do not invent actions. Max 60 nodes. Use the source language."""
 
@@ -172,6 +196,12 @@ def sections(config,source):
                           nodes=nodes,edges=edges),sourceMap=links)
 
 
+class ProposalError(ValueError):
+    def __init__(self,status,message):
+        self.status = status
+        super().__init__(message+"，未保存草稿")
+
+
 def generate(store,user,b,source):
     mode = b.get("mode","model")
     if mode == "offline":
@@ -186,9 +216,21 @@ def generate(store,user,b,source):
     try:
         reply = runner.chat(dict(type="llm",model=config["model"],temperature=0,
                             maxTokens=min(config["maxTokens"],8192)), "",config,
-                            [dict(role="system",content=PROMPT),dict(role="user",content=numbered)])
+                            [dict(role="system",content=PROMPT),dict(role="user",content=numbered)],proposal=True)
+    except HTTPError as exc:
+        exc.close()
+        cause = {401:"模型鉴权失败",403:"模型鉴权失败或无权限",429:"模型繁忙或限流",
+                 503:"模型服务繁忙",502:"模型响应无效或适配服务执行失败",
+                 504:"Codex 子进程超时（300 秒）" if runner.local_codex(config) else "上游网关超时"}
+        raise ProposalError(exc.code if exc.code in cause else 502,
+                            f"{cause.get(exc.code,'模型请求失败')}（HTTP {exc.code}）") from exc
     except (TimeoutError,URLError) as exc:
-        raise ValueError("模型连接失败或超时，未保存草稿") from exc
+        if isinstance(getattr(exc,"reason",exc),TimeoutError):
+            limit = 315 if runner.local_codex(config) else 60
+            raise ProposalError(504,f"SkillLoom 等待模型响应超时（{limit} 秒）") from exc
+        raise ProposalError(502,"无法连接模型服务，请检查接口地址") from exc
+    except (ValueError,KeyError,IndexError,TypeError) as exc:
+        raise ProposalError(502,"模型接口响应格式无效，请检查 chat/completions") from exc
     try:
         plan = json.loads(re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$","",reply.strip(),flags=re.I))
     except json.JSONDecodeError as exc:
@@ -258,15 +300,18 @@ def review(store,user,plan,source,db=None,archive=False):
     issues, warnings = [], []
     def issue(text,node=None,line=None):
         issues.append(dict(message=text,node=node,line=line))
-    dependencies = {}
+    dependencies, line_ops, bindings = {}, {}, {}
     if not archive:
         for line,text in enumerate(lines,1):
-            for ref in sorted(references(text)):
+            line_ops[line] = operations(text)
+            for ref in sorted(line_ops[line]):
                 dependencies.setdefault(ref,line)
         for d in plan.get("dependencies",[]):
             require(isinstance(d,dict) and isinstance(d.get("reference"),str) and d["reference"].strip()
                     and type(d.get("line")) is int and 1<=d["line"]<=len(lines),"请检查依赖名称与原文行号")
-            dependencies[d["reference"]] = d["line"]
+            line = d["line"]
+            ref = match_operation(d["reference"],line_ops[line]) or d["reference"]
+            dependencies.setdefault(ref,line)
     ids = {n["id"] for n in nodes}
     by_id = {n["id"]:n for n in nodes}
     for e in edges:
@@ -313,10 +358,21 @@ def review(store,user,plan,source,db=None,archive=False):
                     bound.add(url)
                 if n["type"] == "business":
                     ref = n.get("reference","")
-                    require(ref and ref in source,"外部依赖需给出原文引用")
-                    require(any(ref in lines[p-1] for p in positions),"依赖与原文行不匹配")
-                    bound.add(ref)
+                    require(isinstance(ref,str) and ref.strip(),"外部依赖需给出原文引用")
+                    require(valid,"依赖与原文行不匹配")
+                    options = {op for p in positions for op in line_ops[p]}
+                    operation = match_operation(ref,options)
+                    if not operation:
+                        require(not any(op.split(maxsplit=1)[0]==command_key(ref) for op in options)
+                                and any(ref in lines[p-1] for p in positions),"依赖与原文行或操作参数不匹配")
+                        operation = ref
+                    bound.add(operation)
+                    matching = [s for s,cmd in store.commands.items() if cmd==operation]
+                    restricted = matching or (operation in options and " " in operation)
+                    bindings[i] = [s for s,service in store.services.items() if service[1](user) and
+                                   (s in matching if restricted else s not in store.commands)]
                     require(n.get("service"),"请绑定已授权服务 · "+ref)
+                    require(n["service"] in bindings[i],"请核对服务权限和操作参数 · "+operation)
                 if n["type"] in ("llm","skill"):
                     require(n.get("profile") and "tools" not in n and "workflow" not in n,
                             "请选择已授权模型，外部 Skill 需绑定服务")
@@ -342,5 +398,5 @@ def review(store,user,plan,source,db=None,archive=False):
         issue(msg,ident if ident in ids else None)
     if not archive:
         layout(nodes,edges)
-    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,warnings=warnings,archive=archive,
+    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,warnings=warnings,archive=archive,bindings=bindings,
                 dependencies=[dict(reference=r,line=l) for r,l in dependencies.items()])

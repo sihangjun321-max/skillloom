@@ -541,8 +541,8 @@ document.onkeydown=e=>{
   if(e.key==='Delete' && selected) remove(selected);
 };
 
-async function post(path,body) {
-  const response=await fetch('/'+path,{method:'POST',headers:credentials(),
+async function post(path,body,signal) {
+  const response=await fetch('/'+path,{method:'POST',headers:credentials(),signal,
     body:body instanceof File?body:JSON.stringify(body)});
   if(!response.ok) throw Error((await response.json()).error || '请求失败，请刷新');
   return path==='export'?response.blob():response.json();

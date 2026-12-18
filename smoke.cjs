@@ -55,6 +55,26 @@ async function test(page) {
   await page.unroute('**/api/list');
   await page.click('#files');
   await page.click('#fromSkill');
+  if(process.env.TEST_LONG_PROPOSAL) {
+    const source='# 工单分级\n读取工单正文 text。\n若包含「闪退」，标为紧急。\n其余标为普通，返回优先级。';
+    await page.fill('#skillSource',source);
+    await page.click('#sanitize');
+    await page.route('**/api/skill-proposal',()=>{}, {times:1});
+    await page.click('#generate');
+    await page.waitForSelector('#stopWaiting');
+    assert(await page.isDisabled('#generate'));
+    await page.click('#stopWaiting');
+    await page.waitForSelector('#message:text("后台")');
+    assert.equal(await page.inputValue('#skillSource'),source);
+    const started=Date.now();
+    await page.click('#generate');
+    await page.waitForSelector('#sendHint:text("已等待")');
+    await page.waitForSelector('#saveAs',{timeout:135000});
+    assert(Date.now()-started>=115000);
+    assert.equal(await page.locator('.miniGraph g').count(),5);
+    console.log('Whole proposal received after',(Date.now()-started)/1000,'seconds');
+    await page.click('#backSource');
+  }
   await page.click('#sampleSkill');
   await page.click('#generate');
   await page.waitForSelector('#saveAs');

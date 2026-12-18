@@ -6,7 +6,7 @@ const date = t => new Date(t*1000).toLocaleString();
 let app, esc, token='', account, name, menuRequest=0;
 export let profiles=[], team=false;
 export const credentials = () => team ? {'X-Skillloom':'1',Authorization:'Bearer '+token} : {'X-Skillloom':'1'};
-const api = (action,params={}) => app.post('api/'+action,{name,...params});
+const api = (action,params={},signal) => app.post('api/'+action,{name,...params},signal);
 const button = (id,label,style='outline') => '<button id="'+id+'" class="'+style+'">'+label+'</button>';
 const field = (id,label,text='',type='text') => '<label class="field">'+label+
   '<input autocomplete="off" id="'+id+'" type="'+type+'" value="'+esc(text)+'"></label>';
@@ -56,7 +56,9 @@ const close = ()=>$('desk').close();
 async function refresh() {
   account=await api('list');
   desk.services=account.services;
-  profiles=(await api('models')).models;
+  const catalog=await api('models');
+  profiles=catalog.models;
+  desk.codexBase=catalog.codexBase;
 }
 
 export async function boot(editor) {
@@ -175,7 +177,8 @@ function models() {
           field('recipient'+i,'成员用户名')+bar(button('allow'+i,'授权')+button('deny'+i,'撤销'))+'</details>':'')+'</div>').join(''):
       note('尚未保存配置。仍可在节点上使用环境变量。'))+
     note('测试会向已保存的接口发送简短请求，可能产生费用。')+'</div><div><h3>添加兼容 OpenAI 的接口</h3>'+
-    bar(button('openai','OpenAI','chip')+button('ollama','本地 Ollama','chip')+button('custom','自定义','chip'))+
+    bar(button('openai','OpenAI','chip')+button('ollama','本地 Ollama','chip')+
+      (desk.codexBase?button('codex','本机 Codex','chip'):'')+button('custom','自定义','chip'))+
     field('label','配置名称','OpenAI')+field('base','接口地址 · 含 /v1','https://api.openai.com/v1')+
     field('secret','API Key · 本地服务可留空','','password')+field('model','模型 ID','gpt-4o-mini')+
     '<div class="pair">'+field('temp','温度 · 0–2','0.7','number')+field('tokens','最大输出 token','2048','number')+'</div>'+
@@ -188,6 +191,11 @@ function models() {
   };
   click('openai',()=>preset('OpenAI','https://api.openai.com/v1','gpt-4o-mini'));
   click('ollama',()=>preset('Ollama','http://127.0.0.1:11434/v1','llama3.2'));
+  click('codex',()=>{
+    preset('本机 Codex',desk.codexBase,'codex-local',0,8192);
+    $('preferred').checked=false;
+    message('使用本机已登录的 Codex CLI，内容将发送给模型。无需填写 API Key。');
+  });
   click('custom',()=>preset('','',''));
   click('saveModel',async()=>{
     if(!value('temp')) throw Error('请填写温度');

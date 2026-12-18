@@ -12,6 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import bridge
+import operations
+import proposal
 import runner
 from workspace import Workspace
 
@@ -127,6 +130,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         store = getattr(self.server, "store", None)
         bearer = self.headers.get("Authorization","")
+        if self.path=="/v1/chat/completions":
+            if (not self.allowed() or not store or not store.codex_base or self.headers.get("Origin")
+                    or not hmac.compare_digest(bearer.encode(),("Bearer "+store.codex_key).encode())):
+                return self.send(403,b"{}")
+            try:
+                size = int(self.headers.get("Content-Length",-1))
+                if not 0<size<=LIMIT:
+                    raise ValueError()
+                body = json.loads(self.rfile.read(size))
+                result = bridge.complete(self.server.codex,body,self.headers.get("X-Skillloom-Purpose"))
+                return self.send(200,encode(result))
+            except bridge.BridgeError as exc:
+                return self.send(exc.status,encode(dict(error=str(exc))))
+            except (ValueError,AttributeError):
+                return self.send(400,b"{}")
         cli = store and store.team and bearer.startswith("Bearer ") and not self.headers.get("Origin")
         if (not self.allowed() or (not cli and self.headers.get("Origin") != "http://" + self.headers["Host"])
                 or self.headers.get("X-Skillloom") != "1"):
@@ -160,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         except PermissionError as exc:
             self.send(403, encode({"error": str(exc)}))
+        except proposal.ProposalError as exc:
+            self.send(exc.status, encode({"error": str(exc)}))
         except Exception as exc:
             self.send(400, encode({"error": str(exc) or type(exc).__name__}))
 
@@ -178,6 +198,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--operations", type=Path, help="Trusted server-side manifest of reviewed read-only Python operations")
     parser.add_argument("--team", action="store_true", help="Require per-user bearer tokens and sandbox scripts")
     parser.add_argument("--issue-user", help="Create or rotate a team user's token, then exit")
     parser.add_argument("--data-dir", type=Path, default=Path.home()/".skillloom")
@@ -188,8 +209,13 @@ if __name__ == "__main__":
             parser.error("--issue-user requires --team")
         print(store.issue(args.issue_user))
         raise SystemExit
+    if args.operations:
+        operations.install(store,args.operations)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.store = store
+        server.codex = None if args.team else bridge.executable()
+        if server.codex:
+            store.codex_base = f"http://127.0.0.1:{server.server_port}/v1"
         stop = threading.Event()
         threading.Thread(target=worker,args=(store,stop),daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/"
