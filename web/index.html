@@ -17,8 +17,14 @@
         <path stroke="#113f39" d="m4 13 14 8 6-3.5"/>
       </svg>SkillLoom
     </strong>
-    <button id="files" aria-haspopup="true"><span id="filename"></span><i data-i="down"></i></button>
+    <button id="files" aria-controls="menu" aria-expanded="false"><span id="filename"></span><span id="canvasVersion"></span><i data-i="down"></i></button>
     <div id="menu" hidden>
+      <section id="switcher">
+        <label class="field">切换工作流<select id="switchFlow"></select></label>
+        <label class="field">选择版本<select id="switchVersion"></select></label>
+        <p id="switchHint" role="status"></p>
+        <button id="openVersion" class="primary" disabled>打开所选版本</button>
+      </section>
       <button id="new"><i data-i="plus"></i>新建工作流</button>
       <button id="fromSkill"><i data-i="llm"></i>从 Skill 生成</button>
       <button id="versions"><i data-i="workflow"></i>版本管理</button>

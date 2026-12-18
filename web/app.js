@@ -74,7 +74,7 @@ const past = [], future = [];
 let flow, input, selected, pending, run, busy=false, error='', logs=false, importing=null, toolMode=false;
 let tx=0, ty=0, scale=1, drag, mapArea, timer;
 const node = id => flow.nodes.find(n => n.id === id);
-const current = () => JSON.stringify({flow,input});
+const current = () => JSON.stringify({flow,input,checkout:desk.checkout});
 const startNode = () => flow.nodes.find(n => n.type==='start');
 const ports = n => {
   if(n.type==='end') return [];
@@ -121,6 +121,7 @@ function changed() {
 }
 function replaceProject(project,imported=false) {
   flow=structuredClone(project.flow);
+  desk.checkout=project.checkout;
   if(imported) separateOverlaps(flow.nodes);
   input=project.input;
   pending=null;
@@ -396,6 +397,7 @@ function info() {
 }
 function status() {
   $('filename').textContent=flow.name || '未命名工作流';
+  $('canvasVersion').textContent=desk.canvasLabel(flow.name);
   $('badge').textContent=flow.nodes.length+' 个节点 · '+(busy?'运行中':error?'验证失败':run?'验证通过':'待验证');
   $('badge').className='float '+(busy?'busy':error?'fail':run?'ok':'');
   $('undo').disabled=!past.length;
@@ -531,7 +533,7 @@ $('logs').onclick=()=>{logs=true;render();};
 $('edit').onclick=()=>{logs=false;render();};
 $('help').onclick=()=>$('guide').showModal();
 document.onkeydown=e=>{
-  if(e.key==='Escape') {pending=null;drag=null;drawNodes();$('menu').hidden=true;}
+  if(e.key==='Escape') {pending=null;drag=null;drawNodes();desk.closeMenu();}
   if(e.target.matches('input,textarea,select')||document.querySelector('dialog[open]')) return;
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z') {
     e.preventDefault(); $(e.shiftKey?'redo':'undo').click();
@@ -593,8 +595,7 @@ $('file').onchange=async()=>{
     notify('请在运行前检查导入的脚本和嵌套流程');
   } catch(e) {notify(e.message);}
 };
-$('files').onclick=()=>$('menu').hidden=!$('menu').hidden;
-document.onclick=e=>{if(!e.target.closest('#files')) $('menu').hidden=true;};
+document.onclick=e=>{if(!e.target.closest('#files,#switcher')) desk.closeMenu();};
 $('new').onclick=()=>newProject({flow:{name:'my-workflow',description:'',nodes:[
   {type:'start',id:'start',x:0,y:0},{type:'end',id:'end',x:520,y:0}],edges:[]},input:'{}'});
 $('sample').onclick=()=>newProject(example);
@@ -624,7 +625,8 @@ $('export').onclick=async()=>{
     if(proof===run?.proof) download(blob,name+'.zip');
   } catch(e) {notify(e.message);run=null;render();}
 };
-await boot({post,escapeHTML,render,checkImport,project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project,true);},
+await boot({post,escapeHTML,render,checkImport,notify,saveLocal,separateOverlaps,
+  project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project,true);},
   mutate:action=>{checkpoint();action(flow);changed();}});
 palette();
 try {

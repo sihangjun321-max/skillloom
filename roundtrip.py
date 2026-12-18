@@ -1,4 +1,4 @@
-"""Run ten reviewed decision slices from locally installed skills through the HTTP editor."""
+"""Test bundled decision examples or verify matching local Skill excerpts."""
 import argparse
 import hashlib
 import io
@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from studio import Handler, Workspace, encode, unpack as studio_unpack
+from roundtrip_samples import HASHES, LINE_HASHES, SAMPLES
 
 
 def rule(field,op,value):
@@ -120,6 +121,7 @@ def build(number,spec):
     ports=["true","false"] if binary else [c[0] for c in cases[:-1]]+["default"]
     node("decide","condition" if binary else "branch","判断下一步",anchor,
          rules=[c[2] for c in cases[:-1]],**({} if binary else {"cases":ports[:-1]}))
+    mapping["decide"]=sorted({c[1]-first+1 for c in cases[:-1]})
     for idx,(result,line,_) in enumerate(cases):
         name=f"result{idx}"
         node(name,"python",result,line,code='result = '+json.dumps({"action":result}))
@@ -131,14 +133,46 @@ def build(number,spec):
     return dict(flow=flow,sourceMap=mapping)
 
 
-def exercise(root,post,output,validator):
-    results=[]
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def samples(root,errors):
     for number,spec in enumerate(suite(),1):
+        slug,first,last,title,fields,cases,examples,fork=spec
+        if root is None:
+            lines=SAMPLES[slug]
+            if len(lines)!=len(cases):
+                raise ValueError(f"{slug} 样本与分支数量不符")
+            cases=[(action,i,rules) for i,(action,_,rules) in enumerate(cases,1)]
+            spec=(slug,1,len(lines),title,fields,cases,examples,fork)
+            source="\n".join(lines)
+        else:
+            path=root/slug/"SKILL.md"
+            try:
+                raw=path.read_text(encoding="utf-8")
+            except (OSError,UnicodeError) as exc:
+                errors.append(dict(path=path.as_posix(),lines=[first,last],error=str(exc)))
+                continue
+            lines=raw.splitlines()
+            actual=digest(raw)
+            if actual!=HASHES[slug]:
+                changed=[n for n,h in sorted(LINE_HASHES[slug].items())
+                         if n>len(lines) or digest(lines[n-1])[:12]!=h]
+                errors.append(dict(path=path.as_posix(),lines=[first,last],changedReferences=changed,
+                                   expected=HASHES[slug],actual=actual,error="原文哈希不匹配"))
+                continue
+            source="\n".join(lines[first-1:last])
+        yield number,spec,source,build(number,spec)
+
+
+def exercise(root,post,output,validator):
+    results,errors=[],[]
+    for number,spec,source,candidate in samples(root,errors):
         slug,first,last,title,fields,_,examples,_=spec
-        raw=(root/slug/"SKILL.md").read_text()
-        source="\n".join(raw.splitlines()[first-1:last])
+        sha=HASHES[slug] if root else digest(source)
         source=post("api/skill-preview",dict(source=source))["source"]
-        plan=post("api/skill-proposal",dict(mode="review",source=source,candidate=build(number,spec)))
+        plan=post("api/skill-proposal",dict(mode="review",source=source,candidate=candidate))
         assert not plan["issues"], (slug,plan["issues"])
         flow=plan["flow"]
         name=flow["name"]
@@ -170,20 +204,27 @@ def exercise(root,post,output,validator):
                 assert r.returncode==0 and json.loads(r.stdout)==row["expected"],(name,r.stderr)
             error=cli({})
             assert error.returncode!=0 and next(iter(fields)) in error.stderr.decode(),(name,error.stderr)
-        record=dict(name=name,source=slug,lines=[first,last],sha256=hashlib.sha256(raw.encode()).hexdigest(),
+        record=dict(name=name,source=slug,lines=[first,last],sha256=sha,mode="local" if root else "bundled",
+                    warnings=plan.get("warnings",[]),
                     nodes=len(flow["nodes"]),edges=len(flow["edges"]),cases=rows,missing=error.stderr.decode().strip())
         print(name,record["nodes"],record["edges"],len(rows),record["missing"],flush=True)
         results.append(record)
         output.writestr(name+".zip",blob)
         output.writestr("workflows/"+name+".json",encode(flow))
     output.writestr("results.json",json.dumps(results,ensure_ascii=False,indent=2))
-    output.write(Path(__file__).parent/"docs/skill-roundtrip.svg","skill-roundtrip.svg")
-    print("Validated",len(results),"skills,",sum(len(r["cases"]) for r in results),"positive + 10 missing input")
+    output.writestr("errors.json",json.dumps(errors,ensure_ascii=False,indent=2))
+    if root and not errors:
+        output.write(Path(__file__).parent/"docs/skill-roundtrip.svg","skill-roundtrip.svg")
+    for error in errors:
+        print(json.dumps(error,ensure_ascii=False),file=sys.stderr)
+    print("Validated",len(results),"skills,",sum(len(r["cases"]) for r in results),"positive +",
+          len(results),"missing input,",len(errors),"skipped")
+    return not errors
 
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("skills",type=Path)
+    parser.add_argument("skills",type=Path,nargs="?",help="Optional local Skill directory. Defaults to bundled samples.")
     parser.add_argument("output",type=Path)
     parser.add_argument("--validator",type=Path)
     args=parser.parse_args()
@@ -197,7 +238,8 @@ def main():
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
             with ZipFile(args.output,"w",ZIP_DEFLATED) as output:
-                exercise(args.skills,post,output,args.validator)
+                if not exercise(args.skills,post,output,args.validator):
+                    raise SystemExit(1)
         finally:
             server.shutdown()
 

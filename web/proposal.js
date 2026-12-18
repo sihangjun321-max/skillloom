@@ -36,8 +36,8 @@ export function editSchema(node,app,close,message) {
   };
 }
 
+const ops={eq:'等于',ne:'不等于',contains:'包含',notContains:'不包含',gt:'大于',gte:'不小于',lt:'小于',lte:'不大于',startsWith:'开头为',endsWith:'结尾为'};
 export function editRules(n,app,close,message) {
-  const ops={eq:'等于',ne:'不等于',contains:'包含',notContains:'不包含',gt:'大于',gte:'不小于',lt:'小于',lte:'不大于',startsWith:'开头为',endsWith:'结尾为'};
   const cases=n.type==='condition'?['true']:n.cases;
   $('deskBody').innerHTML='<p class="note">同组按且或判断，依次匹配各出口，最后走兜底。应用后会替换原表达式。比较值为 JSON。</p>'+
     '<div id="groups"></div><div class="bar"><button class="primary" id="useRules">应用条件</button></div>';
@@ -191,7 +191,7 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
         esc(w.node+' · L'+w.line+' · '+w.message)+'</button>').join('')+
       (p.issues.length?'<div class="error" id="issues">'+p.issues.map((issue,i)=>'<button data-problem="'+i+'">'+
         esc([issue.node,issue.line?'L'+issue.line:'',issue.message].filter(Boolean).join(' · '))+'</button>').join('')+'</div>':
-        '<div class="success">结构和依赖检查通过。请核对每个节点、分支与原文。</div>')+
+        (p.warnings?.length?'':'<div class="success">结构和依赖检查通过。请核对每个节点、分支与原文。</div>'))+
       '<details id="advanced"><summary>'+(p.archive?'查看归档 JSON':'编辑节点、连线和原文行号 · JSON')+'</summary>'+
       '<textarea rows="12" spellcheck="false" class="code" id="planJson" '+(p.archive?'readonly':'')+'></textarea></details>'+
       '<div class="bar"><input id="draftName" aria-label="新草稿名称" placeholder="新草稿名称"><button id="recheck" class="outline">重新校验</button>'+
@@ -218,9 +218,12 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
       highlight(Array.isArray(lines)?lines:[]);
       const cited=Array.isArray(lines)?lines.filter(Number.isInteger).map(line=>
         'L'+line+'  '+(p.source.split('\n')[line-1]||'无有效原文')).join('\n'):'';
+      const rules=Array.isArray(n.rules)?n.rules.map((rule,k)=>Array.isArray(rule?.tests)?
+        (n.cases?.[k]?n.cases[k]+' · ':'')+rule.tests.map(t=>[t?.field,ops[t?.op]||t?.op,JSON.stringify(t?.value)].join(' '))
+          .join(rule.mode==='any'?' 或 ':' 且 '):pretty(rule)).join('\n'):'';
       $('nodeInfo').innerHTML='<div class="bar"><strong>'+esc(n.label||n.id)+'</strong><small>'+esc(n.id)+' · '+esc(n.type)+'</small></div>'+
-        (cited?'<pre>'+esc(cited)+'</pre>':'')+
-        (n.rules?'<strong>分支规则</strong><pre>'+esc(pretty(n.rules))+'</pre>':'')+
+        (rules&&cited?'<div class="pair"><div>分支条件<pre>'+esc(rules)+'</pre></div><div>引用原句<pre>'+
+          esc(cited)+'</pre></div></div>':cited?'<pre>'+esc(cited)+'</pre>':'')+
         (n.rules?'<details><summary>完整节点配置</summary><pre>'+esc(pretty(n))+'</pre></details>':
           '<pre>'+esc(pretty(n))+'</pre>')+
         (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">请选择</option>'+
@@ -261,7 +264,7 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
       if(checked.flow.name===app.project().flow.name) throw Error('请使用不同于当前画布的新名称');
       const d=await api('skill-proposal-save',checked);
       return ()=>{
-        report.innerHTML='<div class="success">已另存 '+esc(d.name)+' · r1。原画布保持不变。</div>'+
+        report.innerHTML='<div class="success">已另存 '+esc(d.name)+' · 草稿 v'+d.rev+'。原画布保持不变。</div>'+
           '<button id="openSaved" class="primary">打开新草稿</button>';
         display('openSaved',async()=>{
           const r=await api('read',{name:d.name});

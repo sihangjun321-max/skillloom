@@ -70,6 +70,25 @@ class ProposalTests(unittest.TestCase):
         p["sourceMap"]["check"] = [5]
         self.assertTrue(self.api("skill-proposal-check",**p)["issues"])
 
+    def test_condition_citation_checks_keyword_and_polarity(self):
+        for negative in (True,False):
+            source=TICKET.replace("若包含","若不包含") if negative else TICKET
+            p=self.api("skill-proposal",source=source,mode="offline")
+            self.assertFalse(p["warnings"])
+            for refs,txt,word in [([2],source,"闪退"),([1,2],source,"闪退"),
+                                  ([3],source.replace("闪退","登录"),"闪退"),
+                                  ([3],TICKET if negative else TICKET.replace("若包含","若不包含"),"否定")]:
+                p.update(source=txt)
+                p["sourceMap"]["check"]=refs
+                result=self.api("skill-proposal-check",**p)
+                self.assertFalse(result["issues"])
+                warning=result["warnings"][0]
+                self.assertEqual(warning["node"],"check")
+                self.assertIn(word,warning["message"])
+            p.update(source=source)
+            p["sourceMap"]["check"]=[2,3]
+            self.assertFalse(self.api("skill-proposal-check",**p)["warnings"])
+
     def test_branch_layout_uses_top_left_and_all_ports(self):
         for count in (1,5,9):
             nodes=[dict(id="decide",type="branch",cases=list(range(count))),

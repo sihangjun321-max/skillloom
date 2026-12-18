@@ -219,6 +219,31 @@ def validate_code(n,source):
                     "不能生成未提供的脚本调用，请绑定外部实现")
 
 
+def citation_warning(node,lines,positions):
+    """Flag suspicious literal matches for review, without inferring the author's intent."""
+    body = [lines[p-1] for p in positions if not (
+        re.match(r"^\s{0,3}#{1,6}\s+",lines[p-1]) or
+        (p<len(lines) and re.fullmatch(r"\s*(?:=+|-+)\s*",lines[p])))]
+    if not body:
+        return "判断只引用了标题，请核对条件并补充规则正文行号"
+    for group in node["rules"]:
+        for test in group["tests"]:
+            keyword = test.get("value")
+            if not isinstance(keyword,str) or not keyword.strip():
+                continue
+            op = test["op"]
+            if op not in ("contains","notContains","eq","ne","startsWith","endsWith"):
+                continue
+            if not any(keyword.casefold() in s.casefold() for s in body):
+                return f"引用正文未找到关键词「{keyword[:60]}」，请核对条件和行号"
+            if op in ("contains","notContains"):
+                pattern = (r"(不|未|没有|并非|does\s+not|doesn't|not)?\s*(?:包含|含有|含|contains?)"
+                           r"\s*[「“‘\"'\x60]?\s*"+re.escape(keyword))
+                signs = {bool(m[1]) for s in body for m in re.finditer(pattern,s,re.I)}
+                if signs and signs!={op=="notContains"}:
+                    return f"关键词「{keyword[:60]}」的否定表达与条件不一致或存在歧义，请人工核对"
+
+
 def review(store,user,plan,source,db=None,archive=False):
     require(isinstance(plan,dict) and isinstance(plan.get("flow"),dict),"需要 flow 对象")
     flow = plan["flow"]
@@ -258,16 +283,16 @@ def review(store,user,plan,source,db=None,archive=False):
         i = n["id"]
         positions = mapping.get(i)
         if not archive:
-            if not (isinstance(positions,list) and positions and
-                    all(type(p) is int and 1<=p<=len(lines) and lines[p-1].strip() for p in positions)):
+            valid = isinstance(positions,list) and positions and all(
+                type(p) is int and 1<=p<=len(lines) and lines[p-1].strip() for p in positions)
+            if not valid:
                 issue("缺少有效原文行号",i)
-            elif n["type"] in ("condition","branch") and all(
-                    re.match(r"^\s{0,3}#{1,6}\s+",lines[p-1]) or
-                    (p<len(lines) and re.fullmatch(r"\s*(?:=+|-+)\s*",lines[p])) for p in positions):
-                warnings.append(dict(node=i,line=positions[0],message="判断只引用了标题，请核对条件并补充规则正文行号"))
             try:
                 if n["type"] in ("condition","branch"):
                     require("rules" in n,"请配置可视化条件")
+                    warning = valid and citation_warning(n,lines,positions)
+                    if warning:
+                        warnings.append(dict(node=i,line=positions[0],message=warning))
                     incoming = [e for e in edges if e.get("target")==i]
                     if len(incoming)==1:
                         edge = incoming[0]
