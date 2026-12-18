@@ -15,6 +15,7 @@ const area = (id,label,text,rows=4) => '<label class="field">'+label+'<textarea 
 const block = x => '<pre>'+esc(typeof x==='string'?x:pretty(x))+'</pre>';
 const bar = html => '<div class="bar">'+html+'</div>';
 const note = text => '<p class="note">'+text+'</p>';
+const flowTitle = name => esc(name || '未命名工作流');
 const body = html => {$('deskBody').innerHTML=html;};
 const message = (text='',bad=false) => {
   $('message').className=bad?'bad':'';
@@ -38,6 +39,7 @@ function open(title,tabs=[]) {
   $('tabs').hidden=!tabs.length;
   tabs.forEach(([,fn],i)=>click('tab'+i,async()=>{
     for(const child of $('tabs').children) child.classList.toggle('active',child.id==='tab'+i);
+    body('');
     await fn();
   }));
   if(!$('desk').open) $('desk').showModal();
@@ -70,13 +72,13 @@ export async function boot(editor) {
   function showWorkspace(tab) {
     name=app.project().flow.name;
     if(name!==known) {known=name;revision=0;saved='';}
-    open('工作区 · '+account.user,[['版本管理',versions],['触发运行',trigger],['运行历史',history],
-      ['成员权限',permissions],['AI 编排',suggest]]);
-    $('tab'+tab).click();
+    const tabs=[['版本管理',versions],['触发运行',trigger],['AI 编排',suggest]];
+    open('工作区 · '+account.user,tabs);
+    $('tab'+tabs.findIndex(([,fn])=>fn===tab)).click();
   }
-  $('workspace').onclick=()=>showWorkspace(0);
-  $('versions').onclick=()=>showWorkspace(0);
-  $('fromSkill').onclick=()=>showWorkspace(4);
+  $('workspace').onclick=()=>showWorkspace(versions);
+  $('versions').onclick=()=>showWorkspace(versions);
+  $('fromSkill').onclick=()=>showWorkspace(suggest);
 }
 
 function models() {
@@ -137,9 +139,13 @@ function load(f,rev,origin=null) {
   close();
 }
 async function versions() {
+  body('<p class="note">正在读取流程…</p>');
+  const loading=$('deskBody').firstElementChild;
   await refresh();
+  if(!loading.isConnected) return;
   const current=account.flows.find(f=>f.name===name);
   const draft=current?.rights.includes('view')?await api('read'):null;
+  if(!loading.isConnected) return;
   const list=draft?.versions||[];
   const latest=list[0]?.version||0, revisions=draft?.revisions||[];
   const owner=current?.rights.includes('owner'), edit=current?.rights.includes('edit');
@@ -148,19 +154,30 @@ async function versions() {
     choices.map(ref=>'<option '+(ref===selected?'selected':'')+'>'+ref+'</option>').join('')+'</select></label>';
   const ref=id=>value(id).startsWith('r')?value(id):Number(value(id).slice(1));
   const flow=app.project().flow;
-  const same=draft && JSON.stringify(flow)===saved && revision===draft.rev;
-  body('<div class="pair"><div><h3>'+esc(name)+'</h3>'+
-    note('服务器草稿 '+(current?'r'+current.rev:'尚未创建')+' · '+(same?'已同步':'未同步')+
+  const onCanvas=flow.name===name;
+  const same=onCanvas && draft && JSON.stringify(flow)===saved && revision===draft.rev;
+  const projects=account.flows.map((f,i)=>({...f,i}));
+  if(!projects.some(f=>f.name===flow.name)) projects.push({name:flow.name,i:'Canvas',rights:[]});
+  projects.sort((a,b)=>Number(b.name===name)-Number(a.name===name));
+  const projectRows=projects.map(f=>{
+    const active=f.name===name;
+    return '<div class="bar projectRow"'+(active?' aria-current="true"':'')+'><div><strong>'+flowTitle(f.name)+'</strong>'+
+      '<small>'+(f.rev?'r'+f.rev+' · '+esc(f.owner):'尚未保存')+(f.name===flow.name?' · 当前画布':'')+'</small></div>'+
+      (f.rights.includes('view')?button('load'+f.i,'载入','chip'):'')+
+      (active?'<b>管理中</b>':button('select'+f.i,'管理','chip'))+'</div>';
+  }).join('');
+  body('<div class="pair"><div><h3 id="managedName">'+flowTitle(name)+'</h3>'+
+    note((current?'草稿 r'+current.rev:'尚未保存到工作区')+(onCanvas?(same?' · 已同步':' · 当前画布'):' · 未载入画布')+
       (latest?' · 默认运行 v'+latest:''))+
-    bar(button('inspect','检查画布')+(!current||edit?button('persist','保存草稿','primary'):''))+
-    (owner?field('releaseNote','发布或回滚说明 · 选填')+bar(button('publish','发布版本')):'')
-    +note('首次保存后你是所有者。修改已有草稿前请先载入。发布前会校验结构和权限，实际执行请使用触发运行。')+
-    '</div><div class="draftList"><h3>工作区草稿</h3>'+account.flows.map((f,i)=>bar('<strong>'+esc(f.name)+'</strong>'+
-      '<small>r'+f.rev+' · '+esc(f.owner)+'</small>'+(f.rights.includes('view')?button('load'+i,'载入','chip'):'')+
-      button('select'+i,'管理','chip'))).join('')+'</div></div><div class="separator"></div>'+
+    (onCanvas?bar(button('inspect','检查画布')+(!current||edit?button('persist','保存草稿','primary'):''))+
+      note(current?'修改已有草稿前请先载入，保存后即可发布。':'保存草稿后可发布第一个版本。'):
+      note('正在查看此流程的版本。点击「载入」可在画布中编辑。'))+
+    (owner&&(onCanvas||list.length>1)?field('releaseNote','发布或回滚说明 · 选填')+
+      (onCanvas?bar(button('publish','发布版本')):''):'')+
+    '</div><div class="draftList"><h3>工作区流程</h3>'+projectRows+'</div></div><div class="separator"></div>'+
     (choices.length>1?'<div class="bar compareVersions">'+picker('compareFrom','从 · 发布版 v / 草稿 r',choices[0])+
       picker('compareTo','到 · 已保存的快照','r'+draft.rev)+button('compare','对比版本')+'</div>':'')+
-    '<div id="comparison"></div><h3>已发布版本</h3>'+
+    '<div id="comparison"></div><h3 id="releaseTitle">已发布版本 · '+flowTitle(name)+'</h3>'+
     (!list.length?note('当前流程暂无可查看的版本。'):list.map(v=>'<section class="release">'+
       bar('<strong>v'+v.version+(latest===v.version?' · 最新':'')+'</strong> '+date(v.created)+
       ' · '+esc(v.author)+(v.source?' · 来自 '+esc(v.source):'')+'<span class="spacer"></span>'+
@@ -168,13 +185,16 @@ async function versions() {
       (edit?button('restore'+v.version,'恢复为草稿','chip'):'')+
       (owner&&v.version<latest?button('rollback'+v.version,'回滚发布','chip'):''))+
       (v.note?'<p>'+esc(v.note)+'</p>':'')+'</section>').join(''))+
-    (revisions.length?'<details id="revisionList"><summary>草稿历史 · '+revisions.length+' 份</summary>'+
+    (revisions.length?'<details id="revisionList"><summary>草稿版本 · '+revisions.length+' 份</summary>'+
       revisions.map(r=>bar('<strong>r'+r.rev+'</strong>'+(r.created?date(r.created)+' · '+esc(r.author):'升级前草稿')+
         (r.source?' · 恢复自 '+esc(r.source):'')+button('view-r'+r.rev,'查看','chip')+
         (edit&&r.rev!==draft.rev?button('restore-r'+r.rev,'恢复为草稿','chip'):''))).join('')+'</details>':''));
+  // Keep delayed responses attached to the view that requested them.
+  const comparison=$('comparison');
   const display=html=>{
-    $('comparison').innerHTML=html;
-    $('comparison').scrollIntoView({block:'nearest'});
+    if(!comparison.isConnected) return;
+    comparison.innerHTML=html;
+    comparison.scrollIntoView({block:'nearest'});
   };
   click('compare',async()=>{
     const from=value('compareFrom'),to=value('compareTo');
@@ -189,7 +209,9 @@ async function versions() {
     click('restore'+id,async()=>{
       if(!confirm('恢复为新草稿并替换当前画布？默认运行版本保持不变。')) return;
       await api('restore',{version,rev:draft.rev});
-      const d=await api('read');load(d.flow,d.rev,d.origin);
+      if(!comparison.isConnected) return;
+      const d=await api('read');
+      if(comparison.isConnected) load(d.flow,d.rev,d.origin);
     });
   }
   revisions.forEach(r=>snapshotActions('-r'+r.rev,'r'+r.rev));
@@ -197,32 +219,37 @@ async function versions() {
   click('persist',async()=>{
     if(flow.name!==name) throw Error('请先载入目标草稿');
     const res=await api('save',{flow,rev:revision});revision=res.rev;saved=JSON.stringify(flow);
-    await versions();message('草稿已保存 · r'+revision);
+    if(comparison.isConnected) {await versions();message('草稿已保存 · r'+revision);}
   });
   click('publish',async()=>{
     if(!same) throw Error('请先保存或载入最新的服务器草稿');
-    const v=await api('publish',{rev:revision,latest,note:value('releaseNote')});await versions();message('已发布 v'+v.version);
+    const v=await api('publish',{rev:revision,latest,note:value('releaseNote')});
+    if(comparison.isConnected) {await versions();message('已发布 v'+v.version);}
   });
-  account.flows.forEach((f,i)=>{
+  projects.forEach(f=>{
+    const i=f.i;
     click('load'+i,async()=>{
       if(!confirm('载入服务器草稿并替换当前画布？')) return;
-      const d=await api('read',{name:f.name});load(d.flow,d.rev,d.origin);
+      const d=await api('read',{name:f.name});
+      if(comparison.isConnected) load(d.flow,d.rev,d.origin);
     });
-    click('select'+i,()=>{name=f.name;known=name;revision=0;saved='';return versions();});
+    click('select'+i,()=>{name=f.name;return versions();});
   });
   list.forEach(v=>{
     snapshotActions(v.version,v.version);
     click('rollback'+v.version,async()=>{
       if(!confirm('将 v'+v.version+' 重新发布为 v'+(latest+1)+'？默认运行和跟随最新版的定时任务将切换。草稿保持不变。')) return;
       const result=await api('rollback',{version:v.version,latest,note:value('releaseNote')});
+      if(!comparison.isConnected) return;
       await versions();message('已从 v'+v.version+' 回滚发布为 v'+result.version);
     });
     click('try'+v.version,async()=>{
       const {flow}=await api('diff',{version:v.version});
+      if(!comparison.isConnected) return;
       const choices=flow.nodes.filter(n=>!['business','wait','approval'].includes(n.type));
-      $('comparison').innerHTML='<label class="field">v'+v.version+' · 调试节点<select id="target">'+
+      comparison.innerHTML='<label class="field">v'+v.version+' · 调试节点<select id="target">'+
         choices.map(n=>'<option value="'+esc(n.id)+'">'+esc(n.label||n.id)+'</option>').join('')+'</select></label>'+
-        area('testValue','data · JSON',app.project().input)+area('upstream','inputs · JSON','{}',2)+
+        area('testValue','data · JSON',onCanvas?app.project().input:'{}')+area('upstream','inputs · JSON','{}',2)+
         bar(button('testVersion','运行选中节点'))+'<div id="debugOut"></div>';
       click('testVersion',async()=>{
         if(!confirm('此操作会实际执行脚本、模型或外部请求，可能产生写入。确认运行？')) return;
@@ -233,33 +260,47 @@ async function versions() {
   });
 }
 function trigger() {
-  body('<h3>'+esc(name)+'</h3>'+note('执行已发布快照。默认使用最新版本，重复提交同一个标识会复用原运行。')+
+  const canView=account.flows.find(f=>f.name===name)?.rights.includes('history');
+  body('<h3>'+flowTitle(name)+'</h3>'+note('执行已发布快照。默认使用最新版本，重复提交同一个标识会复用原运行。')+
     '<div class="pair">'+field('key','业务请求标识',crypto.randomUUID())+field('version','版本号 · 0 表示最新',0,'number')+'</div>'+
-    area('payload','输入 JSON',app.project().input)+bar(button('submitRun','提交运行','primary')+button('another','生成新标识'))+
-    '<div class="separator"></div><h3>定时触发</h3>'+field('period','间隔秒数 · 最少 10 秒',3600,'number')+
-    bar(button('schedule','按以上输入和版本创建定时任务'))+note('服务需保持运行。可在运行历史中查看和取消。'));
-  click('another',()=>{$('key').value=crypto.randomUUID();});
+    area('payload','输入 JSON',app.project().flow.name===name?app.project().input:'{}')+bar(button('submitRun','提交运行','primary')+button('another','生成新标识'))+
+    '<div id="submitted"></div><div class="separator"></div><h3>定时触发</h3>'+field('period','间隔秒数 · 最少 10 秒',3600,'number')+
+    bar(button('schedule','按以上输入和版本创建定时任务')+(canView?button('tasks','定时与待处理任务','chip'):''))+note('定时任务需要保持服务运行。'));
+  const submitted=$('submitted');
+  click('tasks',tasks);
+  click('another',()=>{$('key').value=crypto.randomUUID();submitted.replaceChildren();});
   for(const [btn,action] of [['submitRun','trigger'],['schedule','schedule']]) click(btn,async()=>{
     if(!confirm('确认执行可信的已发布流程？模型可能计费，业务服务可能产生外部写入。')) return;
     const r=await api(action,{key:value('key'),version:Number(value('version')),input:JSON.parse(value('payload')),period:Number(value('period'))});
-    message((action==='schedule'?'已创建定时任务':r.reused?'复用已有运行':'已提交运行')+' · '+r.id+' · 请前往运行历史查看');
+    if(!submitted.isConnected) return;
+    if(action==='trigger'&&canView) {
+      submitted.innerHTML=button('currentRun','查看本次运行','chip');
+      click('currentRun',()=>detail(r.id,trigger));
+    }
+    message((action==='schedule'?'已创建定时任务':r.reused?'复用已有运行':'已提交运行')+' · '+r.id);
   });
 }
 const states={ok:'成功',queued:'排队中',running:'执行中',unknown:'需核实',waiting:'等待中',failed:'失败',rejected:'已拒绝'};
-async function history() {
-  const h=await api('history');
-  body(bar('<h3>'+esc(name)+'</h3>'+button('refresh','刷新','chip'))+
+async function tasks() {
+  const view=$('deskBody').firstElementChild;
+  const h=await api('tasks');
+  if(!view.isConnected) return;
+  body(bar(button('toTrigger','返回触发运行','chip')+'<h3>'+esc(name)+'</h3>'+button('refresh','刷新','chip'))+
     h.jobs.map((j,i)=>bar('每 '+j.period+' 秒 · '+(j.version?'v'+j.version:'最新')+
       (j.due?' · 下次 '+date(j.due):' · 已停用，请检查权限和依赖后重建')+button('stop'+i,'取消定时','danger'))).join('')+
     (h.runs.length?h.runs.map((r,i)=>bar('<b>'+states[r.status]+'</b> v'+r.version+' · '+date(r.created)+' · '+esc(r.actor)+' <code>'+r.id+'</code>'+
-    button('run'+i,'查看详情','chip'))).join(''):note('暂无运行。先在版本管理中发布，再触发运行。')));
-  click('refresh',history);
-  h.jobs.forEach((j,i)=>click('stop'+i,async()=>{await api('unschedule',{id:j.id});await history();}));
-  h.runs.forEach((r,i)=>click('run'+i,()=>detail(r.id)));
+    button('run'+i,'查看详情','chip'))).join(''):note('暂无待处理任务。')));
+  click('refresh',tasks);
+  click('toTrigger',trigger);
+  const refresh=$('refresh');
+  h.jobs.forEach((j,i)=>click('stop'+i,async()=>{await api('unschedule',{id:j.id});if(refresh.isConnected) await tasks();}));
+  h.runs.forEach((r,i)=>click('run'+i,()=>detail(r.id,tasks)));
 }
-async function detail(id) {
+async function detail(id,back) {
+  const view=$('deskBody').firstElementChild;
   const d=await api('detail',{id});
-  body(bar(button('back','返回列表','chip')+'<strong>'+states[d.status]+' · v'+d.version+'</strong><code>'+id+'</code>'+
+  if(!view.isConnected) return;
+  body(bar(button('back','返回','chip')+'<strong>'+states[d.status]+' · v'+d.version+'</strong><code>'+id+'</code>'+
     button('again','刷新','chip')+(d.status==='failed'?button('retry','从检查点续跑'):''))
     +note('预算消耗 · '+esc(JSON.stringify(d.usage)))+(d.error?block(d.error):'')+
     '<details><summary>输入与结果</summary>'+block({input:d.input,output:d.output})+'</details>'+
@@ -270,29 +311,18 @@ async function detail(id) {
       (s.state==='unknown'?area('out'+i,'核对外部系统后，填写已成功的原始 JSON 结果','null')+
         (['condition','branch','round'].includes(s.kind)?field('port'+i,'实际输出端口 · 迭代用 stop / more'):'')+
         bar(button('done'+i,'确认已成功')+button('absent'+i,'确认未发生，允许重试')):'')+'</details>').join(''));
-  click('back',history);click('again',()=>detail(id));
-  click('retry',async()=>{await api('retry',{id});await detail(id);});
+  const again=$('again');
+  const reload=()=>again.isConnected && detail(id,back);
+  click('back',back);click('again',reload);
+  click('retry',async()=>{await api('retry',{id});await reload();});
   d.steps.forEach((s,i)=>{
     for(const op of ['yes','no','done','absent']) click(op+i,async()=>{
       if(!confirm('请确认已核对本次操作，提交后将改变运行状态。')) return;
       const approval=['yes','no'].includes(op);
       await api(approval?'approve':'resolve',{id,node:s.path,accept:op==='yes',decision:op,
         port:$('port'+i)?.value,output:op==='done'?JSON.parse(value('out'+i)):null});
-      await detail(id);
+      await reload();
     });
-  });
-}
-async function permissions() {
-  const d=await api('read');
-  body('<h3>'+esc(name)+' · 成员权限</h3>'+note('当前权限 · '+esc(d.rights.join(' / ')))+
-    (d.rights.includes('owner')?field('member','成员用户名')+
-      bar(Object.entries({view:'查看',edit:'编辑',run:'运行',history:'历史结果'}).map(([k,v])=>
-      '<label><input type="checkbox" id="right-'+k+'">'+v+'</label>').join('')+button('grant','更新权限','primary'))+
-      note('所有选项留空会撤销授权。发布、审批和核实写入仅限所有者。团队账号由服务端签发。')+
-      block(d.grants.map(g=>[g.user,JSON.parse(g.rights)])):''));
-  click('grant',async()=>{
-    await api('grant',{user:value('member'),rights:['view','edit','run','history'].filter(k=>$('right-'+k).checked)});
-    await permissions();message('权限已更新');
   });
 }
 function suggest() {

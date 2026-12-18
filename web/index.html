@@ -56,7 +56,7 @@
       <svg class="float" id="map" viewBox="0 0 152 84" aria-label="缩略图"></svg>
     </section>
     <aside id="panel">
-      <nav><button id="edit" class="active">节点配置</button><button id="logs">运行记录</button></nav>
+      <nav><button id="edit" class="active">节点配置</button><button id="logs">本次结果</button></nav>
       <div id="details"></div>
     </aside>
   </main>
@@ -76,7 +76,7 @@
   <dialog id="guide">
     <h2>从工作流到 Skill</h2>
     <p>在左侧添加节点，拖动卡片调整布局。点右侧圆点再点目标的左侧圆点，或直接拖动连线。点击连线可配置字段映射或删除。拖动画布平移，滚轮缩放。</p>
-    <p>在模型设置中连接服务。在工作区保存草稿、发布版本、提交运行并查看历史。审批、等待与业务节点需要在工作区运行。</p>
+    <p>在模型设置中连接服务。工作区支持版本管理、触发运行和 AI 编排。提交后可查看本次结果，审批和待核实事项在「定时与待处理任务」中处理。</p>
     <p>开始节点设置名称、说明和 JSON 输入。单路输入为 data，多路汇合时 data 是按上游 ID 组织的对象。inputs 始终是这个对象。</p>
     <p>运行后查看各节点输出。只有通过验证的版本才能导出。解压 ZIP 后，将 JSON 传给 <code>python3 scripts/run.py</code>。也可把 ZIP 导入 Skill 节点复用。</p>
     <p>草稿和测试输入保存在当前浏览器。请先下载 JSON 再切换项目。仅运行可信流程，Python 脚本可访问你的文件和网络。LLM 节点会发送提示词给配置的服务商。</p>

@@ -13,6 +13,53 @@ async function test(page) {
   assert.equal(await page.locator('.node').count(), 6);
   assert(await page.isDisabled('#export'));
   if (process.env.SCREENSHOT) await page.screenshot({path: process.env.SCREENSHOT});
+  const canvas=await page.innerText('#filename');
+  const project={name:'lab-01-plan-scope',rev:2,owner:'local',rights:['owner','view','edit','run','history']};
+  await page.route('**/api/list',r=>r.fulfill({json:{user:'local',flows:[project],services:[]}}));
+  await page.route('**/api/read',r=>{
+    assert.equal(r.request().postDataJSON().name,project.name);
+    return r.fulfill({json:{rev:2,flow:{name:project.name},versions:[{version:1,author:'local',created:1}]}});
+  });
+  await page.click('#workspace');
+  await page.waitForSelector('#persist');
+  assert.deepEqual(await page.locator('#tabs button').allTextContents(),['版本管理','触发运行','AI 编排']);
+  const active=page.locator('.draftList [aria-current=true] strong');
+  assert.equal(await active.innerText(),canvas);
+  assert.equal(await page.innerText('#managedName'),canvas);
+  await page.click('#select0');
+  await page.waitForSelector('#view1');
+  assert.equal(await active.innerText(),project.name);
+  assert.equal(await page.innerText('#managedName'),project.name);
+  assert.match(await page.innerText('#releaseTitle'),/lab-01-plan-scope/);
+  assert.equal(await page.locator('#persist').count(),0);
+  let sendDiff;
+  const pending=new Promise(resolve=>{sendDiff=resolve;});
+  await page.route('**/api/diff',async r=>{
+    await pending;
+    await r.fulfill({json:{flow:{name:project.name}}});
+  });
+  await Promise.all([page.waitForRequest('**/api/diff'),page.click('#view1')]);
+  await page.click('#selectCanvas');
+  await page.waitForSelector('#persist');
+  const diffResponse=page.waitForResponse('**/api/diff');
+  sendDiff();
+  await (await diffResponse).finished();
+  assert.equal(await active.innerText(),canvas);
+  assert.equal(await page.innerText('#comparison'),'');
+  await page.unroute('**/api/diff');
+  await page.click('#select0');
+  await page.waitForSelector('#view1');
+  await page.click('#tab1');
+  assert.equal(await page.innerText('#deskBody h3:first-child'),project.name);
+  await page.route('**/api/tasks',r=>r.fulfill({json:{jobs:[],runs:[]}}));
+  await page.click('#tasks');
+  await page.waitForSelector('#toTrigger');
+  assert.match(await page.innerText('#deskBody'),/暂无待处理任务/);
+  await page.unroute('**/api/tasks');
+  await page.click('#closeDesk');
+  assert.equal(await page.innerText('#filename'),canvas);
+  await page.unroute('**/api/read');
+  await page.unroute('**/api/list');
   await page.click('#files');
   await page.click('#fromSkill');
   await page.click('#sampleSkill');
@@ -187,7 +234,7 @@ async function test(page) {
     await page.waitForSelector('#message:text("已提交运行")');
     await page.click('#submitRun');
     await page.waitForSelector('#message:text("复用已有运行")');
-    await page.click('#tab2');await page.click('#run0');
+    await page.click('#currentRun');
     for(let i=0;i<15 && !await page.locator('#deskBody strong:text("成功")').count();i++){
       await page.waitForTimeout(300);await page.click('#again');
     }
@@ -196,6 +243,16 @@ async function test(page) {
     assert.deepEqual(errors, []);
     console.log('Model and workspace smoke tests passed');
   }
+  await page.route('**/session',r=>r.fulfill({json:{team:true}}));
+  await page.route('**/api/list',r=>r.fulfill({json:{user:'test',flows:[],services:[]}}));
+  await page.route('**/api/models',r=>r.fulfill({json:{models:[]}}));
+  await page.reload();
+  await page.fill('#token','local-test');
+  await page.click('#signIn');
+  await page.waitForSelector('.node');
+  await page.click('#workspace');
+  assert.deepEqual(await page.locator('#tabs button').allTextContents(),['版本管理','触发运行','AI 编排']);
+  assert.deepEqual(errors,[]);
 }
 
 (async () => {

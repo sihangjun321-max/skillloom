@@ -205,6 +205,20 @@ db.work()
         self.assertEqual((d["version"],d["output"]), (1,9))
         self.assertEqual(next(s for s in d["steps"] if s["path"]=="charge/call")["attempts"],1)
 
+    def test_tasks_exclude_completed_runs_and_keep_permissions(self):
+        self.publish()
+        finished=self.trigger("finished")
+        self.db.work()
+        active=self.trigger("queued")
+        job=self.call("schedule",period=60,input=1)
+        tasks=self.call("tasks")
+        self.assertEqual([r["id"] for r in tasks["runs"]],[active])
+        self.assertEqual([j["id"] for j in tasks["jobs"]],[job["id"]])
+        self.assertEqual(self.call("detail",id=finished)["status"],"ok")
+        self.call("grant",user="bob",rights=["view"])
+        with self.assertRaises(PermissionError):
+            self.call("tasks","bob")
+
     def test_wait_releases_worker_timer_dedupe_and_cancel(self):
         self.publish(linear("wait",seconds=60))
         rid = self.trigger()

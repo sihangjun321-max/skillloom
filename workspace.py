@@ -345,7 +345,7 @@ class Workspace:
             needed = {"read":"view", "diff":"view", "publish":"owner", "restore":"edit", "save":"edit",
                       "rollback":"owner",
                       "grant":"owner","trigger":"run","schedule":"run","unschedule":"run",
-                      "history":"history","detail":"history","retry":"run","approve":"owner","resolve":"owner"}
+                      "tasks":"history","history":"history","detail":"history","retry":"run","approve":"owner","resolve":"owner"}
             allow(needed[action] in perms)
             draft = one(db, "SELECT * FROM drafts WHERE name=?", name)
             rev = draft["rev"]
@@ -396,9 +396,13 @@ class Workspace:
                 old = snapshot(db,name,b["version"])
                 newer = snapshot(db,name,b["to"]) if b.get("to") else json.loads(draft["flow"])
                 return dict(diff="".join(difflib.unified_diff(lines(old),lines(newer),"published","target")), flow=old)
-            if action == "history":
-                return dict(runs=rows(db, """SELECT id,actor,version,status,created FROM runs
-                            WHERE name=? ORDER BY created DESC LIMIT 100""", name),
+            if action in ("history","tasks"):
+                query = "SELECT id,actor,version,status,created FROM runs WHERE name=?"
+                if action == "tasks":
+                    query += " AND status IN ('queued','running','waiting','unknown') ORDER BY created"
+                else:
+                    query += " ORDER BY created DESC LIMIT 100"
+                return dict(runs=rows(db,query,name),
                             jobs=rows(db,"SELECT id,actor,version,period,due FROM jobs WHERE name=?",name))
             if action == "trigger":
                 return self.enqueue(db,name,user,b)
