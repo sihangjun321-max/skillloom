@@ -23,6 +23,7 @@ class BridgeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.store = Workspace(Path(tmp.name)/"db")
+        self.store.codex_base = "http://127.0.0.1:8765/v1"
         self.plan = json.dumps(proposal.ticket(TICKET))
 
     def profile(self, model="codex-local", base="http://127.0.0.1:8765/v1"):
@@ -30,6 +31,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_only_local_codex_whole_proposal_gets_extra_time(self):
         for ident, expected in [(self.profile(),315), (self.profile("other"),60),
+                                (self.profile(base="http://127.0.0.1:57714/v1"),60),
                                 (self.profile(base="https://127.0.0.1.example.org/v1"),60)]:
             with patch.object(runner,"build_opener") as opener:
                 send = opener.return_value.open
@@ -42,6 +44,70 @@ class BridgeTests(unittest.TestCase):
                 self.store.api("local","modelTest",dict(id=ident))
                 self.assertEqual(send.call_args.kwargs["timeout"],60)
                 self.assertNotIn("X-skillloom-purpose",send.call_args.args[0].headers)
+
+    def test_old_default_does_not_require_manual_migration(self):
+        self.store.codex_base="http://127.0.0.1:57704/v1"
+        old=self.store.api("local","modelSave",dict(label="Codex · 本机",model="gpt-6.3-astra",
+            base="http://127.0.0.1:57714/v1",secret="old-token"))["id"]
+        catalog=self.store.api("local","models",{})
+        builtin=catalog["builtinCodex"]
+        self.assertNotIn(self.store.codex_key,json.dumps(catalog))
+        self.assertEqual(catalog["proposalDefault"],builtin["id"])
+        self.assertEqual(builtin["base"],self.store.codex_base)
+        self.assertFalse(catalog["models"][0]["longProposal"])
+        with patch.object(runner,"build_opener") as opener:
+            send=opener.return_value.open
+            send.return_value.__enter__.return_value.read.return_value=json.dumps(
+                {"choices":[{"message":{"content":self.plan}}]}).encode()
+            self.store.api("local","skill-proposal",dict(id=builtin["id"],source=TICKET))
+            req=send.call_args.args[0]
+            self.assertEqual(req.full_url,self.store.codex_base+"/chat/completions")
+            self.assertEqual(req.get_header("Authorization"),"Bearer "+self.store.codex_key)
+            self.assertEqual(req.get_header("X-skillloom-purpose"),"skill-proposal")
+            self.assertEqual(send.call_args.kwargs["timeout"],315)
+            self.assertEqual(json.loads(req.data)["model"],"codex-local")
+            self.assertEqual(send.call_count,1)
+        saved=self.profile(base=self.store.codex_base)
+        updated=self.store.api("local","models",{})
+        self.assertEqual(updated["proposalDefault"],saved)
+        self.assertEqual([m["id"] for m in updated["models"]],[old,saved])
+        self.assertEqual(self.store.profile("local",old)["secret"],"old-token")
+        self.assertTrue(updated["models"][0]["preferred"])
+        self.store.codex_base=None
+        self.assertIsNone(self.store.api("local","models",{})["builtinCodex"])
+        with self.assertRaises(PermissionError):
+            self.store.profile("local",builtin["id"])
+
+    def test_other_defaults_and_team_never_switch_to_personal_codex(self):
+        for model,base in [("llama","http://localhost:11434/v1"),("codex","https://model.example/v1")]:
+            saved=self.store.api("local","modelSave",dict(label="other",base=base,model=model,default=True))
+            self.assertEqual(self.store.api("local","models",{})["proposalDefault"],saved["id"])
+        builtin=self.store.api("local","models",{})["builtinCodex"]
+        self.store.team=True
+        self.assertIsNone(self.store.api("local","models",{})["builtinCodex"])
+        with self.assertRaises(PermissionError):
+            self.store.profile("local",builtin["id"])
+
+    def test_builtin_generated_nodes_survive_port_change_without_a_saved_profile(self):
+        from test_skillloom import linear
+        catalog=self.store.api("local","models",{})
+        ident=catalog["proposalDefault"]
+        self.assertEqual(ident,catalog["builtinCodex"]["id"])
+        flow=linear("llm",prompt="Translate {{data}}")
+        plan=dict(flow=flow,sourceMap={n["id"]:[1] for n in flow["nodes"]})
+        with patch.object(runner,"chat",return_value=json.dumps(plan)):
+            p=self.store.api("local","skill-proposal",dict(id=ident,source="Translate the text"))
+        self.assertFalse(p["issues"])
+        self.assertEqual(p["flow"]["nodes"][1]["profile"],ident)
+        self.store.api("local","skill-proposal-save",p)
+        self.store.codex_base="http://127.0.0.1:59000/v1"
+        saved=self.store.api("local","read",dict(name=flow["name"]))
+        self.store.check(saved["flow"],"local")
+        self.assertEqual(self.store.profile("local",ident)["base"],self.store.codex_base)
+        self.assertFalse(self.store.api("local","models",{})["models"])
+        self.assertNotIn(self.store.codex_key,json.dumps(saved))
+        with self.assertRaises(PermissionError):
+            self.store.api("local","modelDefault",dict(id=ident))
 
     def test_transport_errors_identify_layer_without_leaking_body(self):
         ident=self.profile()

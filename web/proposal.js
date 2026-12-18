@@ -96,7 +96,7 @@ function diagram(flow,esc) {
   return html+'</svg></div>';
 }
 
-export function fromSkill({app,api,profiles,services,esc,body,message,load,textMode}) {
+export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,message,load,textMode}) {
   body('<div id="conversion"><div class="bar"><h3>从 Skill 生成</h3><span class="spacer"></span>'+
     '<button class="chip" id="textMode">改用任务描述</button></div><div id="proposalForm">'+
     '<div class="bar"><label class="outline uploadSkill">选择 SKILL.md 或 ZIP<input type="file" id="skillFile" accept=".md,.zip" hidden></label>'+
@@ -106,6 +106,8 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
     '<option value="offline">离线 · 工单示例</option><option value="review">导入已编写的提案 JSON</option></select>'+
     '<label id="sectionOption" hidden><input type="checkbox" id="sections"> 按章节分组 · JSON Schema</label>'+
     '<button id="sanitize" class="outline">检查发送内容</button></div>'+
+    '<div id="proposalRoute" class="note" role="status"></div>'+
+    '<button id="useBuiltin" class="chip" hidden>切换到内置 Codex · 保留正文</button>'+
     '<textarea class="code" id="manualPlan" rows="5" hidden placeholder="粘贴包含 flow 和 sourceMap 的 JSON"></textarea>'+
     (profiles.length?'':'<p class="notice">尚未配置模型。可先体验工单示例，或在顶部「模型设置」中保存兼容接口。</p>')+
     '<p class="note">系统会遮盖常见凭据，请再次检查发送内容。ZIP 只读取 workflow.json，不调用模型。</p>'+
@@ -132,14 +134,29 @@ export function fromSkill({app,api,profiles,services,esc,body,message,load,textM
   }
   $('textMode').onclick=textMode;
   $('skillSource').oninput=invalidate;
+  const builtin=profiles.find(p=>p.longProposal);
+  if(proposalDefault) $('strategy').value=proposalDefault;
+  function route() {
+    const selected=profiles.find(p=>p.id===$('strategy').value);
+    $('useBuiltin').hidden=!selected||!builtin||selected.longProposal||$('sections').checked;
+    $('proposalRoute').textContent=!selected?'':selected.longProposal?
+      '内置 Codex · '+selected.base+' · 执行上限 300 秒，接口等待 315 秒，页面最多等待 330 秒。正文将通过本机 CLI 发送给模型服务。':
+      selected.base+' · 接口最多等待 60 秒，上游可能更早超时。';
+  }
   $('strategy').onchange=()=>{
     invalidate();$('manualPlan').hidden=$('strategy').value!=='review';
     $('sectionOption').hidden=['offline','review'].includes($('strategy').value) ||
       profiles.some(p=>p.id===$('strategy').value && p.longProposal);
     if($('sectionOption').hidden) $('sections').checked=false;
+    route();
   };
   $('strategy').onchange();
-  $('sections').onchange=invalidate;
+  $('sections').onchange=()=>{invalidate();route();};
+  $('useBuiltin').onclick=()=>{
+    $('strategy').value=builtin.id;
+    $('strategy').onchange();
+    $('sendHint').textContent='已保留正文，请重新检查发送内容。';
+  };
   $('sampleSkill').onclick=()=>{
     $('skillSource').value=sample;$('strategy').value='offline';$('strategy').onchange();
     $('picked').textContent='工单分级';$('sanitize').click();

@@ -41,6 +41,7 @@ CREATE INDEX IF NOT EXISTS history ON runs(name,created);
 """
 RIGHTS = {"view", "edit", "run", "history"}
 LEASE = 90
+BUILTIN_CODEX = "codexlocal"
 
 
 def dump(value):
@@ -54,6 +55,10 @@ def uid():
 def allow(ok):
     if not ok:
         raise PermissionError("无权执行此操作")
+
+
+def matches_builtin(model,builtin):
+    return bool(builtin and model["base"]==builtin["base"] and model["model"]==builtin["model"])
 
 
 def redact(x):
@@ -155,7 +160,16 @@ class Workspace:
             allow(r)
             return r[0]
 
+    def builtin_codex(self,user):
+        if self.codex_base and not self.team and user=="local":
+            return dict(id=BUILTIN_CODEX,base=self.codex_base,label="本机 Codex",model="codex-local",
+                        longProposal=True,temperature=0,maxTokens=8192)
+
     def profile(self, user, ident, db=None):
+        if ident==BUILTIN_CODEX:
+            builtin=self.builtin_codex(user)
+            allow(builtin)
+            return dict(builtin,user=user,secret=self.codex_key)
         if db is None:
             with self.tx() as conn:
                 return self.profile(user, ident, conn)
@@ -163,7 +177,8 @@ class Workspace:
                           (user=? OR id IN (SELECT model FROM shares WHERE user=?))""", (ident,user,user)).fetchone()
         allow(row)
         config = dict(row)
-        if config["base"]==self.codex_base and runner.local_codex(config):
+        config["longProposal"] = matches_builtin(config,self.builtin_codex(user))
+        if config["longProposal"]:
             config["secret"] = self.codex_key
         return config
 
@@ -255,6 +270,7 @@ class Workspace:
                            (ident, user, label, base, model, secret, temp, tokens, int(preferred)))
                 return dict(id=ident)
             if action in ("modelDefault", "modelDelete","modelGrant"):
+                allow(b["id"]!=BUILTIN_CODEX)
                 allow(self.profile(user, b["id"], db)["user"] == user)
                 if action == "modelDelete":
                     db.execute("DELETE FROM models WHERE id=?", (b["id"],))
@@ -271,11 +287,20 @@ class Workspace:
                           preferred AND user=? AS preferred,secret!='' AS keyed FROM models
                           WHERE user=? OR id IN (SELECT model FROM shares WHERE user=?)
                           ORDER BY preferred DESC,rowid DESC""", user,user,user)
+            builtin=self.builtin_codex(user)
             for model in models:
-                model["longProposal"] = runner.local_codex(model)
+                model["longProposal"] = matches_builtin(model,builtin)
                 if model["owner"] == user:
                     model["shared"] = [r[0] for r in db.execute("SELECT user FROM shares WHERE model=?", (model["id"],))]
-            return dict(models=models,codexBase=self.codex_base)
+            # The proposal picker is independent of the saved default for ordinary nodes.
+            first=models[0] if models else None
+            selected=first
+            old_codex = (first and urlsplit(first["base"]).hostname in ("127.0.0.1","localhost","::1")
+                         and re.search(r"\bcodex\b",first["label"]+" "+first["model"],re.I|re.ASCII))
+            if builtin and (not first or old_codex):
+                selected=next((m for m in models if m["longProposal"]),builtin)
+            return dict(models=models,codexBase=self.codex_base,builtinCodex=builtin,
+                        proposalDefault=selected["id"] if selected else None)
 
     def archive_proof(self,user,flow):
         content = dump([user,dict(flow,name="")]).encode()

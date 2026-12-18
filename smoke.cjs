@@ -55,6 +55,28 @@ async function test(page) {
   await page.unroute('**/api/list');
   await page.click('#files');
   await page.click('#fromSkill');
+  if(process.env.TEST_LEGACY_CODEX) {
+    const source='正文需保留';
+    const catalog=await page.request.post(new URL('/api/models',page.url()).href,{
+      headers:{Origin:new URL(page.url()).origin,'X-Skillloom':'1'},data:{}});
+    const {models,builtinCodex}=await catalog.json();
+    assert.equal(models.length,1);
+    assert.equal(models[0].model,'gpt-6.3-astra');
+    assert.equal(await page.inputValue('#strategy'),builtinCodex.id);
+    assert.match(await page.innerText('#proposalRoute'),/300 秒/);
+    await page.fill('#skillSource',source);
+    await page.selectOption('#strategy',models[0].id);
+    assert.match(await page.innerText('#proposalRoute'),/60 秒/);
+    await page.click('#sanitize');
+    await page.route('**/api/skill-proposal',r=>r.fulfill({status:504,json:{error:'上游网关超时（HTTP 504）'}}),{times:1});
+    await page.click('#generate');
+    await page.waitForSelector('#message:text("504")');
+    await page.click('#useBuiltin');
+    assert.equal(await page.inputValue('#skillSource'),source);
+    assert.equal(await page.inputValue('#strategy'),builtinCodex.id);
+    assert(await page.isDisabled('#generate'));
+    assert.match(await page.innerText('#proposalRoute'),/330 秒/);
+  }
   if(process.env.TEST_LONG_PROPOSAL) {
     const source='# 工单分级\n读取工单正文 text。\n若包含「闪退」，标为紧急。\n其余标为普通，返回优先级。';
     await page.fill('#skillSource',source);

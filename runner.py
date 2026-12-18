@@ -499,7 +499,7 @@ def mcp_call(node, cfg, args=None):
 
 
 def local_codex(config):
-    return config["model"]=="codex-local" and bool(re.fullmatch(
+    return config.get("longProposal") is True and config["model"]=="codex-local" and bool(re.fullmatch(
         r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/v1",config["base"]))
 
 

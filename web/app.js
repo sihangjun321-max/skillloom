@@ -275,8 +275,10 @@ function applyProfile(n,p) {
   Object.assign(n,{profile:p.id,model:p.model,temperature:p.temperature,maxTokens:p.maxTokens});
 }
 function modelFields(n) {
-  const missing=n.profile&&!profiles.some(p=>p.id===n.profile);
+  const builtin=desk.builtinCodex && n.profile===desk.builtinCodex.id;
+  const missing=n.profile&&!builtin&&!profiles.some(p=>p.id===n.profile);
   return '<label class="field">模型配置<select id="provider"><option value="">环境变量</option>'+
+    (builtin?'<option selected value="'+desk.builtinCodex.id+'">本机 Codex · 内置</option>':'')+
     (missing?'<option selected disabled>配置不可用，请重新选择</option>':'')+
     profiles.map(p=>'<option value="'+p.id+'" '+(p.id===n.profile?'selected':'')+'>'+escapeHTML(p.label)+'</option>').join('')+
     '</select></label><button id="manage">管理模型配置</button>'+field('模型 ID','model',n.model)+
