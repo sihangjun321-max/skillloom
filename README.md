@@ -204,7 +204,7 @@ python3 studio.py
 
 ### 同一脚本的多种操作
 
-没有匹配的服务时可以先保存草稿。展开 **查看待绑定操作**，点击节点名可定位到对应节点。也可以点 **下载备份** 保存含正文、行号、依赖和已选服务的 `.proposal.json`，之后在 **从 Skill 生成** 中选择备份继续。
+没有匹配的服务时可以先保存草稿。展开校验摘要可查看待绑定操作、待核对的输入类型和原文提示，点击节点名可定位到对应节点。也可以点 **下载备份** 保存含正文、行号、依赖和已选服务的 `.proposal.json`，之后在 **从 Skill 生成** 中选择备份继续。
 
 提案匹配时，`<skill_dir>/scripts/check.py`、`./scripts/check.py` 和 `scripts/check.py` 指同一相对路径。系统保留原文和行号，分别核对不同的命令参数。同一操作可在多个节点复用同一授权服务。内置 `sha256` 只用于计算摘要，下载和评分需要各自的实现。
 
@@ -225,6 +225,23 @@ python3 studio.py
 示例要求自行部署支持相应参数的 `check.py`。工作区输入如 `{"trace":[{"step":1}],"reviews":[0]}`。独立参数 `<trace>` 会替换为系统生成的临时 JSON 文件路径，只接受对象或数组。指定 `stdin` 时，相应数组通过标准输入传入。脚本必须在 30 秒内向标准输出写入单个 JSON 值。结果按原样传递，包括零分和跳过原因。证据与最终结论应使用不同操作。
 
 清单、脚本及依赖必须仅由受信管理员维护。脚本具有服务进程的文件和网络权限。业务节点只支持工作区发布运行，不能随独立 ZIP 导出。
+
+### 轨迹下载、检查与评分（可选）
+
+以下清单仅供管理员审核后接入。请先准备经过审核的 `scripts/score.py`、`prism.py` 和依赖，替换示例域名和用户，再用上述 `--operations` 选项加载。四种操作可以供多个节点复用。
+
+```json
+{
+  "trace_download": {"type": "trace_download", "hosts": ["traces.example.org"], "users": ["local"]},
+  "trace_inspect": {"command": "scripts/score.py --prism <trace> --inspect", "users": ["local"]},
+  "score_review": {"command": "scripts/score.py --prism <trace> --review-json -", "stdin": "review", "users": ["local"]},
+  "score_direct": {"command": "scripts/score.py --prism <trace>", "users": ["local"]}
+}
+```
+
+- 下载节点引用 `TraceFileDownloadUrl`，输入为同名字符串字段。只允许清单中的完整 HTTPS 域名，不跟随重定向。读取超时 15 秒，最多 4 MiB，接受 UTF-8 JSON 对象或数组，输出为 `{"trace": ...}`。请使用受控的轨迹专用域名，勿把凭据或带密钥的链接写入工作流或运行输入。需要鉴权时请另接受控服务。
+- 旧草稿中的 `--prism <轨迹文件路径>` 与 `--prism <trace>` 匹配。原文和历史版本保持不变。执行时只使用清单中的脚本和固定参数，由服务将 `trace` 对象或数组写入临时 JSON 文件。带评审评分另需 `review` 数组，通过标准输入传递。
+- 重开最新草稿，核对自动匹配结果，逐条检查入边是否保留所需字段，再保存新版本。匹配成功只说明找到了服务。未声明的输入类型会在摘要中提示，运行时仍校验实际值。请用合成数据分别验证本地、下载和内联路径。
 
 ## 验证与边界
 

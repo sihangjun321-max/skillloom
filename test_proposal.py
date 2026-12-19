@@ -363,10 +363,91 @@ class ProposalTests(unittest.TestCase):
             node=dict(type="branch",cases=[value],rules=[dict(mode="all",tests=[
                 dict(field="sourceType",op="eq",value=value)])])
             self.assertIsNone(proposal.citation_warning(node,["从"+word+"读取轨迹"],[1]))
+            self.assertIsNone(proposal.citation_warning(node,["优先使用"+word+"轨迹文件，不要重抄内容。"],[1]))
             for text in ("读取轨迹","不允许"+word,"禁止使用"+word):
                 self.assertTrue(proposal.citation_warning(node,[text],[1]))
             node["cases"]=["unknown"]
             self.assertTrue(proposal.citation_warning(node,[word],[1]))
+
+    def test_inline_exception_requires_direct_scoring_on_false_path(self):
+        from test_skillloom import graph,start,end
+        direct="scripts/score.py --prism <轨迹文件路径>"
+        review=direct+" --review-json -"
+        lines=[""]*30
+        lines[22]="需要评审时执行 `"+review+"`。"
+        lines[29]="只有内联数组时，直接评分 `"+direct+"`。"
+        test=dict(field="sourceType",op="ne",value="inline")
+        flow=graph([start,("needsReview","condition",dict(rules=[dict(mode="all",tests=[test])])),
+                    ("withReview","business",dict(reference=review)),("direct","business",dict(reference=direct)),end],
+                   [("start","needsReview"),("needsReview","withReview","true"),("needsReview","direct","false"),
+                    ("withReview","end"),("direct","end")])
+        refs=dict(start=[23],needsReview=[23,30],withReview=[23],direct=[30],end=[30])
+        def check():
+            p=self.api("skill-proposal-check",source="\n".join(lines),flow=flow,sourceMap=refs)
+            self.assertFalse(p["issues"])
+            return p["warnings"]
+        self.assertEqual(check(),[])
+        self.assertEqual(test,dict(field="sourceType",op="ne",value="inline"))
+        refs["needsReview"]=[23]
+        self.assertTrue(check())
+        refs["needsReview"]=[23,30]
+        for line in ("禁止内联数组直接评分","只有内联数组时不直接评分","内联数组也要评审",
+                     "只有内联数组时无需直接评分","只有内联数组时直接评分，但禁止内联数组直接评分"):
+            lines[29]=line+" `"+direct+"`。"
+            self.assertTrue(check())
+        lines[29]="只有内联数组时直接评分 `"+direct+"`。"
+        flow["edges"][1]["port"],flow["edges"][2]["port"]="false","true"
+        self.assertTrue(check())
+
+    def test_legacy_trace_operations_reopen_without_rewriting_source_or_snapshot(self):
+        from test_skillloom import graph,start,end
+        ops=["TraceFileDownloadUrl"]+["scripts/score.py --prism <轨迹文件路径>"+suffix
+                                      for suffix in (" --inspect"," --review-json -","")]
+        ids=["downloadTrace","inspectTrace","retryInspect","scoreReview","rescoreReview","scoreValidReview","scoreWithoutReview"]
+        indices=[0,1,1,2,2,2,3]
+        chain=["start",*ids,"end"]
+        flow=graph([start,*[(n,"business",dict(reference=ops[k])) for n,k in zip(ids,indices)],end],
+                   list(zip(chain,chain[1:])))
+        refs={n:[k+1] for n,k in zip(ids,indices)}
+        plan=dict(flow=flow,source="\n".join(ops),sourceMap=dict(start=[1],end=[4],**refs))
+        name=flow["name"]
+        self.api("skill-proposal-save",**plan)
+        # Emulate the literal operation keys stored by 7a127f5.
+        with self.db.tx() as db:
+            db.execute("UPDATE proposal_dependencies SET operations=? WHERE name=?",
+                       (json.dumps({n:ops[k] for n,k in zip(ids,indices)}),name))
+        def read():
+            d=self.api("read",name=name)
+            self.assertEqual(d["origin"]["source"],plan["source"])
+            self.assertEqual(d["flow"],flow)
+            return d["origin"]["suggestions"]
+        allowed={"alice"}
+        def register(name,op,writes=False):
+            self.db.register(name,lambda c:None,lambda u:u in allowed,lambda *a:self.fail("executed"),
+                             writes=writes,command=op)
+        self.assertEqual(read(),{})
+        names=["trace_download","trace_inspect","score_review","score_direct"]
+        register(names[0],ops[0])
+        for k in range(1,4):
+            register("wrong"+str(k),ops[k].replace("<轨迹文件路径>","<file>"))
+        self.assertEqual(read(),{"downloadTrace":"trace_download"})
+        for k in range(1,4):
+            register(names[k],ops[k].replace("<轨迹文件路径>","<trace>"))
+        matches=read()
+        self.assertEqual(matches,{n:names[k] for n,k in zip(ids,indices)})
+        register("second_review",ops[2])
+        self.assertEqual(read(),{n:names[k] for n,k in zip(ids,indices) if k!=2})
+        allowed.clear()
+        self.assertEqual(read(),{})
+        allowed.add("alice")
+        for n in flow["nodes"][1:-1]:
+            n["service"]=matches[n["id"]]
+        self.api("save",name=name,rev=1,flow=flow)
+        self.api("publish",name=name,rev=2)
+        self.assertTrue(all("service" not in n for n in self.api("diff",name=name,version="r1")["flow"]["nodes"]))
+        allowed.clear()
+        with self.assertRaises(PermissionError):
+            self.api("trigger",name=name,input={},key="revoked")
 
     def test_skill_dir_only_normalizes_the_script_root(self):
         cmd="scripts/score.py --prism <trace> --review-json -"

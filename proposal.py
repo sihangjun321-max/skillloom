@@ -27,7 +27,8 @@ def command_key(ref):
     ref = re.sub(r"""^["']?(\S+?)["']?(?=\s|$)""",r"\1",ref)
     if ref.lower().startswith(SKILL_ROOT):
         ref = ref[len(SKILL_ROOT):]
-    return ref.removeprefix("./")
+    # Only the legacy Prism file argument is an alias. Keep every other flag and value.
+    return re.sub(r"(?<= --prism )<轨迹文件路径>(?= |$)","<trace>",ref.removeprefix("./"))
 
 
 def operations(text):
@@ -88,6 +89,8 @@ Any other external script, executable skill or service must be a business node w
 from the source and config {}. Different flags on the same script are distinct operations. Cite each complete
 command on its own node with its exact line. Never fabricate its implementation. Use dependencies:[{"reference":"scripts/a.py",
 "line":3}] for external requirements, including unresolved ones. Never silently omit a dependency.
+For --prism <trace> or --prism <轨迹文件路径>, keep the original citation and pass trace as a JSON object
+or array, never a path. Preserve the review array for --review-json - and TraceFileDownloadUrl for downloads.
 Keep all actions as a proposed graph only. Do not invent actions. Max 60 nodes. Use the source language."""
 
 
@@ -272,12 +275,46 @@ def source_type_evidence(node,index,test,body):
             or value not in aliases or node["cases"][index] not in (value,aliases[value])):
         return False
     word = aliases[value]
-    evidence = [s for s in body if word in s]
+    evidence = [part for line in body for part in re.split(r"[，,。；;！？!?]",line) if word in part]
     return bool(evidence) and not any(re.search(r"不|禁止|排除|无法|未|无需|非",s)
                                       for s in evidence)
 
 
-def citation_warning(node,lines,positions):
+def inline_direct_evidence(node,body,edges,commands):
+    """An inline exception is evidence only if the two paths actually lead to the cited operations."""
+    if node["type"]!="condition" or len(node["rules"][0]["tests"])!=1:
+        return False
+    sentences = [s for line in body for s in re.split(r"[。；;！？!?]",line) if "内联" in s]
+    if not any(re.search(r"(?:只有|仅有|仅当|仅提供|只提供|只有提供)\s*内联数组(?:时|的情况下)?[，,\s]*(?:才|则)?直接评分",s)
+               for s in sentences):
+        return False
+    if any(re.search(r"禁止|不得|不能|不要|不应|不允许|不直接|无需直接|非内联|内联数组.{0,6}(?<!无)(?:需|要|必须)评审",s)
+           for s in sentences):
+        return False
+    outgoing = defaultdict(list)
+    for edge in edges:
+        outgoing[edge["source"]].append(edge)
+
+    def first_scores(port):
+        todo = [e["target"] for e in outgoing[node["id"]] if e.get("port")==port]
+        seen, scores = set(), set()
+        while todo:
+            i = todo.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            cmd = commands.get(i,"")
+            if re.fullmatch(r"(?:[\w./-]+/)?score\.py --prism <trace>(?: --review-json -)?",cmd):
+                scores.add(cmd)
+            else:
+                todo.extend(e["target"] for e in outgoing[i])
+        return scores
+
+    direct = first_scores("false")
+    return len(direct)==1 and first_scores("true")=={next(iter(direct))+" --review-json -"}
+
+
+def citation_warning(node,lines,positions,edges=(),commands=None):
     """Flag suspicious literal matches for review, without inferring the author's intent."""
     body = [lines[p-1] for p in positions if not (
         re.match(r"^\s{0,3}#{1,6}\s+",lines[p-1]) or
@@ -292,6 +329,11 @@ def citation_warning(node,lines,positions):
             op = test["op"]
             if op not in ("contains","notContains","eq","ne","startsWith","endsWith"):
                 continue
+            if (op=="ne" and test["field"]=="sourceType" and keyword=="inline"
+                    and any("内联" in s for s in body)):
+                if inline_direct_evidence(node,body,edges,commands or {}):
+                    continue
+                return "请核对内联数组的直接评分依据，以及判断为否时的评分路径"
             if not any(keyword.casefold() in s.casefold() for s in body):
                 if source_type_evidence(node,index,test,body):
                     continue
@@ -304,10 +346,10 @@ def citation_warning(node,lines,positions):
                     return f"关键词「{keyword[:60]}」的否定表达与条件不一致或存在歧义，请人工核对"
 
 
-def compatible_inputs(flow,node,required):
-    """Reject known incompatible mappings. Unknown runtime values are checked by the service."""
+def unchecked_inputs(flow,node,required):
+    """None means incompatible. Otherwise list fields whose types still need runtime checks."""
     if not required:
-        return True
+        return []
     edges = [e for e in flow["edges"] if e["target"]==node["id"]]
     upstream = {n["id"]:n.get("fields",{}) for n in flow["nodes"]}
     mapped = any(e.get("mapping") for e in edges)
@@ -319,20 +361,28 @@ def compatible_inputs(flow,node,required):
                 fields[dest] = edge.get("fields",{}).get(dest) or schema.get(path,{})
         elif len(edges)==1:
             fields = edge.get("fields") or schema
-    return all((not mapped or key in fields) and fields.get(key,{}).get("type") in (None,*types)
-               for key,types in required.items())
+    unknown = []
+    for key,types in required.items():
+        kind = fields.get(key,{}).get("type")
+        if (mapped and key not in fields) or (kind and kind not in types):
+            return None
+        if not kind:
+            unknown.append(key)
+    return sorted(unknown)
 
 
 def binding_options(store,user,flow,node,operation):
     ref = node.get("reference","")
+    # Old drafts retain the original operation strings. Do not rewrite their snapshots.
+    operation = command_key(operation)
     if not isinstance(ref,str) or not (ref==operation or match_operation(ref,[operation])):
         return [],None
     exact = {s for s,cmd in store.commands.items() if cmd==operation}
     options = []
     for name,(_,permitted,_,_) in store.services.items():
-        if name not in exact and (exact or name in store.commands or " " in operation):
+        if name not in exact and (exact or name in store.commands or " " in operation or operation=="TraceFileDownloadUrl"):
             continue
-        if not permitted(user) or not compatible_inputs(flow,node,store.service_inputs.get(name)):
+        if not permitted(user) or unchecked_inputs(flow,node,store.service_inputs.get(name)) is None:
             continue
         options.append(name)
     if not node.get("service") and len(options)==1 and options[0] in exact and not store.services[options[0]][3]:
@@ -346,7 +396,7 @@ def binding_options(store,user,flow,node,operation):
 
 def binding_status(store,user,flow,commands):
     """Resolve without changing the saved revision or invoking a service."""
-    bindings, suggestions, groups = {}, {}, {}
+    bindings, suggestions, groups, checks = {}, {}, {}, {}
     for n in flow["nodes"]:
         i = n["id"]
         if n["type"]!="business" or i not in commands:
@@ -354,13 +404,17 @@ def binding_status(store,user,flow,commands):
         op = commands[i]
         options,unique = binding_options(store,user,flow,n,op)
         bindings[i] = options
-        if n.get("service") in options:
-            continue
-        if unique and not n.get("service"):
+        if unique:
             suggestions[i] = unique
-        else:
+        selected = n.get("service") or unique
+        if selected not in options:
             groups.setdefault(op,[]).append(i)
+        else:
+            missing = unchecked_inputs(flow,n,store.service_inputs.get(selected))
+            if missing:
+                checks.setdefault((op,tuple(missing)),[]).append(i)
     return dict(bindings=bindings,suggestions=suggestions,
+                inputChecks=[dict(operation=op,nodes=ids,fields=list(fields)) for (op,fields),ids in checks.items()],
                 pending=[dict(operation=op,nodes=ids) for op,ids in groups.items()])
 
 
@@ -405,7 +459,7 @@ def review(store,user,plan,source,db=None,archive=False):
                 if (upstream and isinstance(path,str) and path!="$" and path.split(".")[0] not in upstream
                         and "default" not in e.get("fields",{}).get(dest,{})):
                     issue("未声明上游字段 · "+path,e["source"])
-    bound = set()
+    bound, conditions = set(), []
     for n in nodes:
         i = n["id"]
         positions = mapping.get(i)
@@ -417,9 +471,8 @@ def review(store,user,plan,source,db=None,archive=False):
             try:
                 if n["type"] in ("condition","branch"):
                     require("rules" in n,"请配置可视化条件")
-                    warning = valid and citation_warning(n,lines,positions)
-                    if warning:
-                        warnings.append(dict(node=i,line=positions[0],message=warning))
+                    if valid:
+                        conditions.append((n,positions))
                     incoming = [e for e in edges if e.get("target")==i]
                     if len(incoming)==1:
                         edge = incoming[0]
@@ -472,11 +525,15 @@ def review(store,user,plan,source,db=None,archive=False):
             issue("未关联依赖 · "+ref,next((i for i,v in mapping.items() if isinstance(v,list) and line in v),None),line)
     try:
         runner.validate(flow,hosted=True)
+        for condition,positions in conditions:
+            warning = citation_warning(condition,lines,positions,edges,commands)
+            if warning:
+                warnings.append(dict(node=condition["id"],line=positions[0],message=warning))
     except (KeyError,TypeError,ValueError,SyntaxError,AttributeError) as exc:
         msg = "工作流存在环路" if isinstance(exc,CycleError) else str(exc)
         ident = msg.split(":")[0]
         issue(msg,ident if ident in ids else None)
-    status = binding_status(store,user,flow,commands) if not issues else dict(bindings={},pending=[],suggestions={})
+    status = binding_status(store,user,flow,commands if not issues else {})
     for n in nodes:
         i = n["id"]
         if i not in status["bindings"]:

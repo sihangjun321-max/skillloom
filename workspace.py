@@ -357,7 +357,8 @@ class Workspace:
                             all(isinstance(s,dict) and "input" in s and "expected" in s for s in samples),
                             "测试示例需包含 input 和 expected")
                     db.execute("INSERT INTO proposal_examples VALUES(?,?)",(name,dump(samples)))
-            return dict(name=name,rev=1,pending=result["pending"])
+            return dict(name=name,rev=1,pending=result["pending"],inputChecks=result["inputChecks"],
+                        warnings=result["warnings"])
 
     def api(self, user, action, b):
         if action == "mcp-tools":

@@ -96,6 +96,21 @@ function diagram(flow,esc) {
   return html+'</svg></div>';
 }
 
+export function reviewSummary({pending=[],inputChecks=[],warnings=[]},esc) {
+  const count=groups=>groups.reduce((n,g)=>n+g.nodes.length,0);
+  const labels=[];
+  if(pending.length) labels.push(count(pending)+' 个节点待绑定，暂不能运行或发布');
+  if(inputChecks.length) labels.push(count(inputChecks)+' 个节点需核对输入');
+  if(warnings.length) labels.push(warnings.length+' 条原文提示');
+  if(!labels.length) return '';
+  const groups=[...pending,...inputChecks].map(g=>'<div class="bar"><code>'+esc(g.operation)+'</code>'+
+    '<small>'+(g.fields?'未声明输入类型 · '+esc(g.fields.join('、')):'待绑定')+'</small>'+
+    g.nodes.map(id=>'<button class="chip" data-pending="'+esc(id)+'">'+esc(id)+'</button>').join('')+'</div>');
+  return '<details id="pendingGroups"><summary>'+labels.join(' · ')+'</summary>'+groups.join('')+
+    warnings.map((w,i)=>'<button class="notice" data-warning="'+i+'" data-pending="'+esc(w.node)+'">'+
+      esc(w.node+' · L'+w.line+' · '+w.message)+'</button>').join('')+'</details>';
+}
+
 export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,load,textMode}) {
   body('<div id="conversion"><div class="bar"><h3>从 Skill 生成</h3><span class="spacer"></span>'+
     '<button class="chip" id="textMode">改用任务描述</button></div><div id="proposalForm">'+
@@ -238,17 +253,6 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       locked.forEach(el=>el.disabled=false);
     }
   });
-  function pendingGroups(groups=[]) {
-    if(!groups.length) return '';
-    return '<details id="pendingGroups"><summary>查看 '+groups.length+' 类待绑定操作</summary>'+
-      groups.map(g=>'<div class="bar"><code>'+esc(g.operation)+'</code><span>'+g.nodes.length+' 个节点</span>'+
-        g.nodes.map(id=>'<button class="chip" data-pending="'+esc(id)+'">'+esc(id)+'</button>').join('')+
-        '</div>').join('')+'</details>';
-  }
-  function pendingText(groups=[]) {
-    const count=groups.reduce((n,g)=>n+g.nodes.length,0);
-    return count?count+' 个节点待绑定，暂不能运行或发布。':'';
-  }
   function show(p) {
     result=p;
     const f=p.flow;
@@ -260,12 +264,10 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       (p.archive?'仅还原归档中的 JSON。请审阅全部节点、脚本和嵌套依赖。':p.source.split('\n').map((s,i)=>
         '<div data-line="'+(i+1)+'"><small>'+(i+1)+'</small><span>'+esc(s||' ')+'</span></div>').join(''))+
       '</div></section><section><h3>画布预览</h3>'+diagram(f,esc)+'<div id="nodeInfo"></div></section></div>'+
-      (p.warnings||[]).map((w,i)=>'<button class="notice" data-warning="'+i+'">'+
-        esc(w.node+' · L'+w.line+' · '+w.message)+'</button>').join('')+
       (p.issues.length?'<div class="error" id="issues">'+p.issues.map((issue,i)=>'<button data-problem="'+i+'">'+
         esc([issue.node,issue.line?'L'+issue.line:'',issue.message].filter(Boolean).join(' · '))+'</button>').join('')+'</div>':
         '')+
-      (p.pending?.length&&!p.issues.length?'<p class="note">'+pendingText(p.pending)+'可先保存草稿。</p>'+pendingGroups(p.pending):'')+
+      reviewSummary(p,esc)+
       '<details id="advanced"><summary>'+(p.archive?'查看归档 JSON':'编辑节点、连线和原文行号 · JSON')+'</summary>'+
       '<textarea rows="12" spellcheck="false" class="code" id="planJson" '+(p.archive?'readonly':'')+'></textarea></details>'+
       '<div class="bar"><input id="draftName" aria-label="新草稿名称" placeholder="新草稿名称"><button id="recheck" class="outline">重新校验</button>'+
@@ -334,9 +336,6 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       if(index>=0) select(index);
       if(issue.line) highlight([issue.line]);
     });
-    report.querySelectorAll('[data-warning]').forEach(b=>b.onclick=()=>{
-      select(f.nodes.findIndex(n=>n.id===p.warnings[+b.dataset.warning].node));
-    });
     select(0);
     function request(){
       const x=JSON.parse(json.value);
@@ -364,8 +363,7 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       try {d=await api('skill-proposal-save',checked);}
       finally {report.inert=false;}
       return ()=>{
-        report.innerHTML='<div class="success" role="status">已保存草稿 v'+d.rev+'。'+pendingText(d.pending)+
-          '</div>'+pendingGroups(d.pending)+
+        report.innerHTML='<div class="success" role="status">已保存草稿 v'+d.rev+'。</div>'+reviewSummary(d,esc)+
           '<button id="openSaved" class="primary">打开新草稿</button>';
         $('desk').scrollTop=0;
         const open=async id=>{

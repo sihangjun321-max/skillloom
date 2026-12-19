@@ -1,4 +1,4 @@
-import {fromSkill,editRules,editSchema} from './proposal.js';
+import {fromSkill,editRules,editSchema,reviewSummary} from './proposal.js';
 const $ = id => document.getElementById(id);
 const value = id => $(id).value.trim();
 const pretty = x => JSON.stringify(x,null,2);
@@ -224,6 +224,16 @@ function models() {
   });
 }
 
+function applySuggestions(flow,suggestions) {
+  let matched=0;
+  for(const n of flow.nodes) {
+    if(n.type==='business' && !n.service && Object.hasOwn(suggestions,n.id)) {
+      n.service=suggestions[n.id];
+      matched++;
+    }
+  }
+  return matched;
+}
 function load(f,rev,origin=null,ref='r'+rev) {
   app.checkImport(f);
   const latest=ref==='r'+rev;
@@ -231,16 +241,12 @@ function load(f,rev,origin=null,ref='r'+rev) {
   let matched=0;
   if(latest && origin?.suggestions) {
     f=structuredClone(f);
-    for(const n of f.nodes) {
-      if(n.type==='business' && !n.service && Object.hasOwn(origin.suggestions,n.id)) {
-        n.service=origin.suggestions[n.id];
-        matched++;
-      }
-    }
+    matched=applySuggestions(f,origin.suggestions);
   }
   app.load({flow:f,checkout:rev?{name:f.name,rev,ref}:undefined,input:origin?.examples?.length?pretty(origin.examples[0].input):'{}'});
   name=f.name;
-  if(matched) app.notify('已匹配 '+matched+' 个服务绑定，请核对并保存草稿。');
+  if(matched) app.notify('已匹配 '+matched+' 个服务绑定，'+
+    (origin.inputChecks?.length?'部分输入类型未声明，请核对输入后保存草稿。':'请核对并保存草稿。'));
   else if(JSON.stringify(app.project().flow)!==JSON.stringify(f)) {
     app.notify(ref==='r'+rev && rev?'已自动调整布局，尚未保存。可在版本管理中保存或放弃。':'已自动调整画布布局，原快照保持不变。');
   }
@@ -268,11 +274,15 @@ async function versions() {
   const loaded=checkout && draft && revision===draft.rev;
   const serialized=canonical(flow);
   const same=loaded && !historical && serialized===canonical(draft.flow);
-  let autoLayout=false;
+  let autoLayout=false, matchedOnly=false;
   if(loaded && !historical && !same) {
     const adjusted=structuredClone(draft.flow);
     app.separateOverlaps(adjusted.nodes);
     autoLayout=serialized===canonical(adjusted);
+    if(draft.origin?.suggestions && !autoLayout) {
+      applySuggestions(adjusted,draft.origin.suggestions);
+      matchedOnly=serialized===canonical(adjusted);
+    }
   }
   const sync=historical?'基于'+esc(versionLabel(checkout.ref))+' 编辑':
     same?'已同步':autoLayout?'已自动调整布局，尚未保存':
@@ -288,6 +298,7 @@ async function versions() {
     '</div><dl class="versionSummary"><dt>画布来源</dt><dd id="canvasSource">'+esc(desk.canvasLabel(name)||'本地画布')+'</dd>'+
     '<dt>最新草稿</dt><dd>'+(draft?'v'+draft.rev:'暂无')+'</dd>'+
     '<dt>最新发布版</dt><dd>'+(latest?'v'+latest:'尚未发布')+'</dd></dl></div><div class="separator"></div>'+
+    ((same||autoLayout||matchedOnly)&&draft.origin?reviewSummary(draft.origin,esc):'')+
     (choices.length>1?'<div class="bar compareVersions">'+picker('compareFrom','从 · 已保存的快照',from)+
       picker('compareTo','到 · 已保存的快照','r'+draft.rev)+button('compare','对比版本')+'</div>':'')+
     '<div id="comparison"></div><h3 id="releaseTitle">已发布版本 · '+flowTitle(name)+'</h3>'+
@@ -346,6 +357,9 @@ async function versions() {
     });
   }
   revisions.forEach(r=>snapshotActions('-r'+r.rev,'r'+r.rev));
+  $('deskBody').querySelectorAll('[data-pending]').forEach(b=>b.onclick=()=>{
+    if(flow.nodes.some(n=>n.id===b.dataset.pending)) {close();app.select(b.dataset.pending);}
+  });
   click('discardLayout',async()=>{
     app.mutate(f=>{f.nodes=structuredClone(draft.flow.nodes);});
     await versions();

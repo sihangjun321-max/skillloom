@@ -110,9 +110,17 @@ async function test(page) {
   plan.sourceMap.check=[1];
   await page.fill('#planJson',JSON.stringify(plan));
   await page.click('#recheck');
+  await page.click('#pendingGroups summary');
+  assert.equal(await page.locator('#proposalReport #pendingGroups').count(),1);
+  assert(await page.isEnabled('#saveAs'));
   await page.click('[data-warning="0"]');
   assert.match(await page.innerText('#sourcePane .mark'),/工单分级/);
   assert.match(await page.innerText('#nodeInfo'),/L1.*工单分级/);
+  await page.click('#advanced summary');
+  plan.sourceMap.check=[3];
+  await page.fill('#planJson',JSON.stringify(plan));
+  await page.click('#recheck');
+  await page.waitForSelector('#pendingGroups',{state:'detached'});
   await page.click('#backSource');
   await page.selectOption('#strategy','review');
   const cmd='python3 <skill_dir>/scripts/score.py --prism <trace> --inspect';
@@ -151,7 +159,8 @@ async function test(page) {
   await page.fill('#draftName',pendingName+'-copy');
   await page.click('#saveAs');
   await page.waitForSelector('#openSaved');
-  assert.match(await page.innerText('#proposalReport .success'),/草稿 v1.*1 个节点待绑定/);
+  assert.match(await page.innerText('#proposalReport .success'),/草稿 v1/);
+  assert.match(await page.innerText('#pendingGroups summary'),/1 个节点待绑定/);
   await page.click('#pendingGroups summary');
   await page.click('[data-pending="inspect"]');
   await page.waitForSelector('#details [data-field="service"]');
