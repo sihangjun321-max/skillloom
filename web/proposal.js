@@ -238,6 +238,17 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       locked.forEach(el=>el.disabled=false);
     }
   });
+  function pendingGroups(groups=[]) {
+    if(!groups.length) return '';
+    return '<details id="pendingGroups"><summary>查看 '+groups.length+' 类待绑定操作</summary>'+
+      groups.map(g=>'<div class="bar"><code>'+esc(g.operation)+'</code><span>'+g.nodes.length+' 个节点</span>'+
+        g.nodes.map(id=>'<button class="chip" data-pending="'+esc(id)+'">'+esc(id)+'</button>').join('')+
+        '</div>').join('')+'</details>';
+  }
+  function pendingText(groups=[]) {
+    const count=groups.reduce((n,g)=>n+g.nodes.length,0);
+    return count?count+' 个节点待绑定，暂不能运行或发布。':'';
+  }
   function show(p) {
     result=p;
     const f=p.flow;
@@ -253,11 +264,12 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
         esc(w.node+' · L'+w.line+' · '+w.message)+'</button>').join('')+
       (p.issues.length?'<div class="error" id="issues">'+p.issues.map((issue,i)=>'<button data-problem="'+i+'">'+
         esc([issue.node,issue.line?'L'+issue.line:'',issue.message].filter(Boolean).join(' · '))+'</button>').join('')+'</div>':
-        (p.warnings?.length?'':'<div class="success">结构和依赖检查通过。请核对每个节点、分支与原文。</div>'))+
+        '')+
+      (p.pending?.length&&!p.issues.length?'<p class="note">'+pendingText(p.pending)+'可先保存草稿。</p>'+pendingGroups(p.pending):'')+
       '<details id="advanced"><summary>'+(p.archive?'查看归档 JSON':'编辑节点、连线和原文行号 · JSON')+'</summary>'+
       '<textarea rows="12" spellcheck="false" class="code" id="planJson" '+(p.archive?'readonly':'')+'></textarea></details>'+
       '<div class="bar"><input id="draftName" aria-label="新草稿名称" placeholder="新草稿名称"><button id="recheck" class="outline">重新校验</button>'+
-      (!p.archive?'<button id="backupProposal" class="outline">下载提案备份</button>':'')+
+      (!p.archive?'<button id="backupProposal" class="outline">下载备份</button>':'')+
       '<button id="saveAs" class="primary">确认另存草稿</button></div>'+
       (p.issues.length&&!p.archive?'<p class="note">还有 '+p.issues.length+' 项待处理。可先下载含已检查正文与节点的 JSON，之后在「从 Skill 生成」中选择备份继续。修复后请重新校验。</p>':'')+
       '<small>另存不会修改原画布或发布。脱敏原文与行号仅保存在工作区，不随 ZIP 导出。</small>';
@@ -313,6 +325,10 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       g.onclick=()=>select(+g.dataset.index);
       g.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')g.onclick();};
     });
+    report.querySelectorAll('[data-pending]').forEach(b=>b.onclick=()=>{
+      select(f.nodes.findIndex(n=>n.id===b.dataset.pending));
+      $('nodeInfo').scrollIntoView({block:'nearest'});
+    });
     report.querySelectorAll('[data-problem]').forEach(b=>b.onclick=()=>{
       const issue=p.issues[+b.dataset.problem], index=f.nodes.findIndex(n=>n.id===issue.node);
       if(index>=0) select(index);
@@ -343,13 +359,26 @@ export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,loa
       const checked=request();
       app.checkImport(checked.flow);
       if(checked.flow.name===app.project().flow.name) throw Error('请使用不同于当前画布的新名称');
-      const d=await api('skill-proposal-save',checked);
+      report.inert=true;
+      let d;
+      try {d=await api('skill-proposal-save',checked);}
+      finally {report.inert=false;}
       return ()=>{
-        report.innerHTML='<div class="success">已另存 '+esc(d.name)+' · 草稿 v'+d.rev+'。原画布保持不变。</div>'+
+        report.innerHTML='<div class="success" role="status">已保存草稿 v'+d.rev+'。'+pendingText(d.pending)+
+          '</div>'+pendingGroups(d.pending)+
           '<button id="openSaved" class="primary">打开新草稿</button>';
-        display('openSaved',async()=>{
+        $('desk').scrollTop=0;
+        const open=async id=>{
           const r=await api('read',{name:d.name});
-          return ()=>load(r.flow,r.rev,r.origin);
+          return ()=>{
+            load(r.flow,r.rev,r.origin);
+            if(id && r.flow.nodes.some(n=>n.id===id)) app.select(id);
+          };
+        };
+        display('openSaved',()=>open());
+        report.querySelectorAll('[data-pending]').forEach((b,i)=>{
+          b.id='openPending'+i;
+          display(b.id,()=>open(b.dataset.pending));
         });
       };
     });

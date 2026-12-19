@@ -64,3 +64,25 @@ class OperationTests(unittest.TestCase):
         for value in [{"trace":"/tmp/path","reviews":[]},{"trace":[],"reviews":"path"},{"trace":[]}]:
             with self.assertRaises(ValueError):
                 call({},value,"id")
+
+    def test_proposal_checks_file_and_stdin_types_before_auto_binding(self):
+        from operations import register
+        cmd=self.spec["command"]+" --review-json -"
+        register(self.db,self.base,"judge",dict(self.spec,command=cmd,stdin="reviews"))
+        flow=linear("business",reference=cmd)
+        plan=dict(flow=flow,source=cmd,sourceMap=dict(start=[1],step=[1],end=[1]))
+        fields=flow["nodes"][0]["fields"]={"trace":{"type":"string"},"reviews":{"type":"array"}}
+        for trace,reviews in [("string","array"),("object","object")]:
+            fields["trace"]["type"]=trace
+            fields["reviews"]["type"]=reviews
+            p=self.db.api("alice","skill-proposal-check",plan)
+            self.assertEqual(p["bindings"]["step"],[])
+            self.assertTrue(p["pending"])
+        fields["reviews"]["type"]="array"
+        p=self.db.api("alice","skill-proposal-check",plan)
+        self.assertEqual(p["flow"]["nodes"][1]["service"],"judge")
+        self.db.api("alice","skill-proposal-save",plan)
+        flow["edges"][0]["mapping"]={"trace":"trace"}
+        self.db.api("alice","save",dict(flow=flow,name=flow["name"],rev=1))
+        with self.assertRaisesRegex(ValueError,"输入"):
+            self.db.api("alice","publish",dict(name=flow["name"],rev=2))

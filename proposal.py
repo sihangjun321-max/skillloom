@@ -265,6 +265,18 @@ def validate_code(n,source):
                     "不能生成未提供的脚本调用，请绑定外部实现")
 
 
+def source_type_evidence(node,index,test,body):
+    aliases = {"local":"本地","download":"下载","inline":"内联"}
+    value = test["value"]
+    if (node["type"]!="branch" or test["field"]!="sourceType" or test["op"]!="eq"
+            or value not in aliases or node["cases"][index] not in (value,aliases[value])):
+        return False
+    word = aliases[value]
+    evidence = [s for s in body if word in s]
+    return bool(evidence) and not any(re.search(r"不|禁止|排除|无法|未|无需|非",s)
+                                      for s in evidence)
+
+
 def citation_warning(node,lines,positions):
     """Flag suspicious literal matches for review, without inferring the author's intent."""
     body = [lines[p-1] for p in positions if not (
@@ -272,7 +284,7 @@ def citation_warning(node,lines,positions):
         (p<len(lines) and re.fullmatch(r"\s*(?:=+|-+)\s*",lines[p])))]
     if not body:
         return "判断只引用了标题，请核对条件并补充规则正文行号"
-    for group in node["rules"]:
+    for index,group in enumerate(node["rules"]):
         for test in group["tests"]:
             keyword = test.get("value")
             if not isinstance(keyword,str) or not keyword.strip():
@@ -281,6 +293,8 @@ def citation_warning(node,lines,positions):
             if op not in ("contains","notContains","eq","ne","startsWith","endsWith"):
                 continue
             if not any(keyword.casefold() in s.casefold() for s in body):
+                if source_type_evidence(node,index,test,body):
+                    continue
                 return f"引用正文未找到关键词「{keyword[:60]}」，请核对条件和行号"
             if op in ("contains","notContains"):
                 pattern = (r"(不|未|没有|并非|does\s+not|doesn't|not)?\s*(?:包含|含有|含|contains?)"
@@ -288,6 +302,66 @@ def citation_warning(node,lines,positions):
                 signs = {bool(m[1]) for s in body for m in re.finditer(pattern,s,re.I)}
                 if signs and signs!={op=="notContains"}:
                     return f"关键词「{keyword[:60]}」的否定表达与条件不一致或存在歧义，请人工核对"
+
+
+def compatible_inputs(flow,node,required):
+    """Reject known incompatible mappings. Unknown runtime values are checked by the service."""
+    if not required:
+        return True
+    edges = [e for e in flow["edges"] if e["target"]==node["id"]]
+    upstream = {n["id"]:n.get("fields",{}) for n in flow["nodes"]}
+    mapped = any(e.get("mapping") for e in edges)
+    fields = {}
+    for edge in edges:
+        schema = upstream.get(edge["source"],{})
+        if mapped:
+            for dest,path in edge.get("mapping",{}).items():
+                fields[dest] = edge.get("fields",{}).get(dest) or schema.get(path,{})
+        elif len(edges)==1:
+            fields = edge.get("fields") or schema
+    return all((not mapped or key in fields) and fields.get(key,{}).get("type") in (None,*types)
+               for key,types in required.items())
+
+
+def binding_options(store,user,flow,node,operation):
+    ref = node.get("reference","")
+    if not isinstance(ref,str) or not (ref==operation or match_operation(ref,[operation])):
+        return [],None
+    exact = {s for s,cmd in store.commands.items() if cmd==operation}
+    options = []
+    for name,(_,permitted,_,_) in store.services.items():
+        if name not in exact and (exact or name in store.commands or " " in operation):
+            continue
+        if not permitted(user) or not compatible_inputs(flow,node,store.service_inputs.get(name)):
+            continue
+        options.append(name)
+    if not node.get("service") and len(options)==1 and options[0] in exact and not store.services[options[0]][3]:
+        try:
+            store.services[options[0]][0](node.get("config",{}))
+        except (TypeError,KeyError,ValueError,PermissionError):
+            return options,None
+        return options,options[0]
+    return options,None
+
+
+def binding_status(store,user,flow,commands):
+    """Resolve without changing the saved revision or invoking a service."""
+    bindings, suggestions, groups = {}, {}, {}
+    for n in flow["nodes"]:
+        i = n["id"]
+        if n["type"]!="business" or i not in commands:
+            continue
+        op = commands[i]
+        options,unique = binding_options(store,user,flow,n,op)
+        bindings[i] = options
+        if n.get("service") in options:
+            continue
+        if unique and not n.get("service"):
+            suggestions[i] = unique
+        else:
+            groups.setdefault(op,[]).append(i)
+    return dict(bindings=bindings,suggestions=suggestions,
+                pending=[dict(operation=op,nodes=ids) for op,ids in groups.items()])
 
 
 def review(store,user,plan,source,db=None,archive=False):
@@ -304,7 +378,7 @@ def review(store,user,plan,source,db=None,archive=False):
     issues, warnings = [], []
     def issue(text,node=None,line=None):
         issues.append(dict(message=text,node=node,line=line))
-    dependencies, line_ops, bindings = {}, {}, {}
+    dependencies, line_ops, commands = {}, {}, {}
     if not archive:
         for line,text in enumerate(lines,1):
             line_ops[line] = operations(text)
@@ -375,15 +449,8 @@ def review(store,user,plan,source,db=None,archive=False):
                                 and any(ref in lines[p-1] for p in positions),"依赖与原文行或操作参数不匹配")
                         operation = ref
                     bound.add(operation)
-                    matching = [s for s,cmd in store.commands.items() if cmd==operation]
-                    restricted = matching or (operation in options and " " in operation)
-                    bindings[i] = [s for s,service in store.services.items() if service[1](user) and
-                                   (s in matching if restricted else s not in store.commands)]
-                    if not n.get("service"):
-                        hint = "请绑定已授权服务" if bindings[i] else "暂无可绑定服务，请管理员注册并授权"
-                        issue(hint+" · "+operation,i,positions[0])
-                        continue
-                    require(n["service"] in bindings[i],"请核对服务权限和操作参数 · "+operation)
+                    commands[i] = operation
+                    continue
                 if n["type"] in ("llm","skill"):
                     require(n.get("profile") and "tools" not in n and "workflow" not in n,
                             "请选择已授权模型，外部 Skill 需绑定服务")
@@ -409,7 +476,20 @@ def review(store,user,plan,source,db=None,archive=False):
         msg = "工作流存在环路" if isinstance(exc,CycleError) else str(exc)
         ident = msg.split(":")[0]
         issue(msg,ident if ident in ids else None)
+    status = binding_status(store,user,flow,commands) if not issues else dict(bindings={},pending=[],suggestions={})
+    for n in nodes:
+        i = n["id"]
+        if i not in status["bindings"]:
+            continue
+        if i in status["suggestions"]:
+            n["service"] = status["suggestions"][i]
+        if n.get("service"):
+            try:
+                require(n["service"] in status["bindings"][i],"请核对服务权限和操作参数 · "+commands[i])
+                store.check({"nodes":[n]},user,db)
+            except (KeyError,ValueError,TypeError,PermissionError) as exc:
+                issue(str(exc),i)
     if not archive:
         layout(nodes,edges)
-    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,warnings=warnings,archive=archive,bindings=bindings,
+    return dict(flow=flow,source=source,sourceMap=mapping,issues=issues,warnings=warnings,archive=archive,operations=commands,**status,
                 dependencies=[dict(reference=r,line=l) for r,l in dependencies.items()])

@@ -223,9 +223,8 @@ class ProposalTests(unittest.TestCase):
                        dependencies=[dict(reference="python3 "+c,line=i+1) for i,c in enumerate(commands)])
         p=self.api("skill-proposal",source=source,mode="review",candidate=candidate)
         self.assertEqual([(d["reference"],d["line"]) for d in p["dependencies"]],list(zip(commands,[1,2,3])))
-        self.assertTrue(p["issues"])
-        with self.assertRaises(ValueError):
-            self.api("skill-proposal-save",**p)
+        self.assertFalse(p["issues"])
+        self.assertEqual(len(p["pending"]),3)
         calls=[]
         def handler(name):
             def run(config,data,key):
@@ -237,8 +236,8 @@ class ProposalTests(unittest.TestCase):
         self.db.register("private",lambda c:None,lambda u:False,handler("private"),command=commands[0])
         p=self.api("skill-proposal-check",**p)
         self.assertEqual(p["bindings"],{name:[name] for name in names})
-        for node in flow["nodes"][1:-1]:
-            node["service"]=node["id"]
+        self.assertFalse(p["pending"])
+        self.assertEqual([node["service"] for node in flow["nodes"][1:-1]],names)
         flow["nodes"][1]["reference"]="python3 "+commands[0]
         flow["nodes"][2]["service"]="score"
         with self.assertRaisesRegex(ValueError,"操作"):
@@ -263,41 +262,111 @@ class ProposalTests(unittest.TestCase):
             lines[line-1]="`python3 <skill_dir>/"+commands[line]+"`"
         nodes={"downloadTrace":1,"inspectTrace":18,"retryInspection":18,"scoreReview":23,
                "rescoreReview":23,"scoreValidReview":23,"scoreWithoutReview":30}
-        chain=["start",*nodes,"end"]
-        flow=graph([start,*[(node,"business",dict(reference=lines[line-1].strip("`"))) for node,line in nodes.items()],end],
-                   list(zip(chain,chain[1:])))
+        # Reproduce the reported graph size without the original Skill or any actual trace data.
+        extras=[("fork"+str(i),"parallel",{}) for i in range(12)]
+        extras.extend(("task"+str(i),"python",dict(code="result = data")) for i in range(16))
+        chain=["start",*[n[0] for n in extras],*nodes,"end"]
+        flow=graph([start,*extras,*[(node,"business",dict(reference=lines[line-1].strip("`"))) for node,line in nodes.items()],end],
+                   list(zip(chain,chain[1:]))+[(f"fork{i}",f"task{i+1}") for i in range(12)])
+        self.assertEqual((len(flow["nodes"]),len(flow["edges"])),(37,48))
+        business={n["id"]:n for n in flow["nodes"] if n["type"]=="business"}
         source="\n".join(lines)
         refs=[dict(reference=lines[line-1].strip("`"),line=line) for line in commands]
-        positions={"start":[1],"end":[30],**{node:[line] for node,line in nodes.items()}}
+        positions={node:[nodes.get(node,1)] for node in chain}
         p=self.api("skill-proposal-check",source=source,flow=flow,sourceMap=positions,dependencies=refs)
-        self.assertEqual(len(p["issues"]),7,p["issues"])
-        self.assertEqual({i["node"] for i in p["issues"]},set(nodes))
-        self.assertTrue(all("绑定" in i["message"] for i in p["issues"]))
+        self.assertEqual(p["issues"],[])
+        self.assertEqual([len(g["nodes"]) for g in p["pending"]],[1,2,3,1])
+        self.assertEqual({i for g in p["pending"] for i in g["nodes"]},set(nodes))
         self.assertEqual({d["line"]:d["reference"] for d in p["dependencies"]},commands)
         self.assertTrue(all(not p["bindings"][node] for node in nodes))
         self.assertEqual(p["source"],source)
-        self.assertEqual(flow["nodes"][2]["reference"],lines[17].strip("`"))
+        self.assertEqual(business["inspectTrace"]["reference"],lines[17].strip("`"))
         old=[dict(reference="/"+commands[line],line=line) for line in (18,23,30)]
         refreshed=self.api("skill-proposal-check",**{**p,"dependencies":p["dependencies"]+old})
         self.assertEqual(refreshed["dependencies"],p["dependencies"])
         self.assertEqual(refreshed["issues"],p["issues"])
-        with self.assertRaises(ValueError):
-            self.api("skill-proposal-save",**p)
+        name=flow["name"]
+        saved=self.api("skill-proposal-save",**{**p,"pending":[]})
+        self.assertEqual(saved["pending"],p["pending"])
+        draft=self.api("read",name=name)
+        self.assertEqual(draft["flow"],flow)
+        self.assertEqual(draft["origin"]["sourceMap"],positions)
+        self.assertEqual(draft["origin"]["source"],source)
+        self.assertEqual(draft["origin"]["dependencies"],p["dependencies"])
+        self.assertEqual(draft["origin"]["pending"],p["pending"])
+        with self.assertRaisesRegex(ValueError,"绑定"):
+            self.api("publish",name=name,rev=1)
         for line,cmd in commands.items():
             self.db.register("op"+str(line),lambda cfg:None,lambda u:u=="alice",
                              lambda *a:self.fail("service ran during review"),command=cmd)
-        flow["nodes"][2]["reference"]='python3 "./scripts/score.py" --prism <trace> --inspect'
-        flow["nodes"][3]["reference"]="<skill_dir>/scripts/score.py"
+        reopened=self.api("read",name=name)
+        self.assertEqual(reopened["origin"]["suggestions"],{node:"op"+str(line) for node,line in nodes.items()})
+        self.assertEqual(reopened["flow"],draft["flow"])
+        flow["name"]="another-trace"
+        business["inspectTrace"]["reference"]='python3 "./scripts/score.py" --prism <trace> --inspect'
+        business["retryInspection"]["reference"]="<skill_dir>/scripts/score.py"
         p=self.api("skill-proposal-check",**p)
         self.assertEqual(p["bindings"],{node:["op"+str(line)] for node,line in nodes.items()})
-        for n in flow["nodes"][1:-1]:
-            n["service"]=p["bindings"][n["id"]][0]
-        flow["nodes"][1]["service"]="sha256"
+        self.assertFalse(p["pending"])
+        business["downloadTrace"]["service"]="sha256"
         with self.assertRaisesRegex(ValueError,"操作参数"):
             self.api("skill-proposal-save",**p)
-        flow["nodes"][1]["service"]="op1"
+        business["downloadTrace"]["service"]="op1"
         self.assertEqual(self.api("skill-proposal-check",**p)["issues"],[])
         self.assertEqual(self.api("skill-proposal-save",**p)["rev"],1)
+
+    def test_ambiguous_or_write_service_requires_selection_and_rechecks_at_execution(self):
+        from test_skillloom import linear
+        cmd="scripts/check.py --inspect"
+        flow=linear("business",reference=cmd)
+        name=flow["name"]
+        plan=dict(source=cmd,sourceMap=dict(start=[1],step=[1],end=[1]),flow=flow)
+        allowed=["alice"]
+        for key,writes in [("write",True),("read",False)]:
+            self.db.register(key,lambda c:None,lambda u:u in allowed,lambda *a:self.fail("unexpected call"),
+                             writes=writes,command=cmd)
+            p=self.api("skill-proposal-check",**plan)
+            self.assertFalse(p["issues"])
+            self.assertTrue(p["pending"])
+            self.assertNotIn("service",flow["nodes"][1])
+        flow["nodes"][1]["service"]="read"
+        self.assertFalse(self.api("skill-proposal-save",**plan)["pending"])
+        self.api("publish",name=name,rev=1)
+        self.db.commands["read"]="scripts/check.py --other"
+        with self.assertRaisesRegex(ValueError,"操作"):
+            self.api("trigger",name=name,input={},key="wrong-command")
+        self.db.commands["read"]=cmd
+        allowed.clear()
+        with self.assertRaises(PermissionError):
+            self.api("trigger",name=name,input={},key="revoked")
+        with self.assertRaises(PermissionError):
+            self.api("publish",name=name,rev=1)
+        allowed.append("alice")
+        flow["nodes"][1].update(service="sha256",reference="sha256")
+        self.api("save",name=name,rev=1,flow=flow)
+        with self.assertRaisesRegex(ValueError,"操作"):
+            self.api("publish",name=name,rev=2)
+
+    def test_pending_draft_and_origin_roll_back_together(self):
+        from test_skillloom import linear
+        cmd="scripts/check.py --inspect"
+        flow=linear("business",reference=cmd)
+        with self.assertRaisesRegex(ValueError,"测试示例"):
+            self.api("skill-proposal-save",flow=flow,source=cmd,examples=[{}],
+                     sourceMap=dict(start=[1],step=[1],end=[1]))
+        with self.db.tx() as db:
+            for table in ("drafts","revisions","origins","proposal_dependencies"):
+                self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
+
+    def test_source_type_alias_needs_branch_and_cited_evidence(self):
+        for value,word in [("local","本地"),("download","下载"),("inline","内联")]:
+            node=dict(type="branch",cases=[value],rules=[dict(mode="all",tests=[
+                dict(field="sourceType",op="eq",value=value)])])
+            self.assertIsNone(proposal.citation_warning(node,["从"+word+"读取轨迹"],[1]))
+            for text in ("读取轨迹","不允许"+word,"禁止使用"+word):
+                self.assertTrue(proposal.citation_warning(node,[text],[1]))
+            node["cases"]=["unknown"]
+            self.assertTrue(proposal.citation_warning(node,[word],[1]))
 
     def test_skill_dir_only_normalizes_the_script_root(self):
         cmd="scripts/score.py --prism <trace> --review-json -"

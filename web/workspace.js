@@ -226,10 +226,22 @@ function models() {
 
 function load(f,rev,origin=null,ref='r'+rev) {
   app.checkImport(f);
-  desk.origin=origin?{...origin,name:f.name}:null;
+  const latest=ref==='r'+rev;
+  desk.origin=origin?{...origin,name:f.name,bindings:latest?origin.bindings:null}:null;
+  let matched=0;
+  if(latest && origin?.suggestions) {
+    f=structuredClone(f);
+    for(const n of f.nodes) {
+      if(n.type==='business' && !n.service && Object.hasOwn(origin.suggestions,n.id)) {
+        n.service=origin.suggestions[n.id];
+        matched++;
+      }
+    }
+  }
   app.load({flow:f,checkout:rev?{name:f.name,rev,ref}:undefined,input:origin?.examples?.length?pretty(origin.examples[0].input):'{}'});
   name=f.name;
-  if(JSON.stringify(app.project().flow)!==JSON.stringify(f)) {
+  if(matched) app.notify('已匹配 '+matched+' 个服务绑定，请核对并保存草稿。');
+  else if(JSON.stringify(app.project().flow)!==JSON.stringify(f)) {
     app.notify(ref==='r'+rev && rev?'已自动调整布局，尚未保存。可在版本管理中保存或放弃。':'已自动调整画布布局，原快照保持不变。');
   }
   close();

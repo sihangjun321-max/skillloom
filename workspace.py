@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS models(id PRIMARY KEY, user, label, base, model, secr
 CREATE TABLE IF NOT EXISTS shares(model, user, PRIMARY KEY(model,user));
 CREATE TABLE IF NOT EXISTS drafts(name PRIMARY KEY, owner, rev, flow);
 CREATE TABLE IF NOT EXISTS origins(name PRIMARY KEY, source, mapping);
+CREATE TABLE IF NOT EXISTS proposal_dependencies(name PRIMARY KEY, refs, operations);
 CREATE TABLE IF NOT EXISTS proposal_examples(name PRIMARY KEY, samples);
 CREATE TABLE IF NOT EXISTS grants(name, user, rights, PRIMARY KEY(name,user));
 CREATE TABLE IF NOT EXISTS versions(name, version, author, created, flow, PRIMARY KEY(name,version));
@@ -122,6 +123,7 @@ class Workspace:
         self.archive_key = secrets.token_bytes(32)
         self.services = {}
         self.commands = {}
+        self.service_inputs = {}
         with self.tx() as db:
             db.executescript(SCHEMA)
         self.register("sha256", lambda c: require(c == {}, "SHA256 无参数"), lambda user: True,
@@ -183,14 +185,27 @@ class Workspace:
         return config
 
     def check(self, flow, user, db=None):
+        commands = {}
+        if flow.get("name") and any(n["type"]=="business" for n in flow["nodes"]):
+            if db is None:
+                with self.tx() as conn:
+                    return self.check(flow,user,conn)
+            record = db.execute("SELECT operations FROM proposal_dependencies WHERE name=?",(flow["name"],)).fetchone()
+            if record:
+                commands = json.loads(record[0])
         for n in flow["nodes"]:
             if n["type"] in runner.NETWORK:
                 runner.connection(n,user,self.team)
             if n["type"] == "business":
-                require(n.get("service"), "请绑定已授权服务")
+                require(n.get("service"), n["id"]+" 待绑定已授权服务，暂不能运行或发布")
                 require(n["service"] in self.services, "服务未注册")
                 validate, permitted, _, _ = self.services[n["service"]]
                 allow(permitted(user))
+                if n["id"] in commands:
+                    op = commands[n["id"]]
+                    options,_ = proposal.binding_options(self,user,flow,n,op)
+                    require(n["service"] in options,
+                            n["id"]+" 服务与原操作、参数或输入不匹配")
                 validate(n.get("config", {}))
             if n["type"] == "llm" or (n["type"] == "skill" and "instructions" in n):
                 if n.get("profile"):
@@ -334,13 +349,15 @@ class Workspace:
             save_draft(db,name,user,0,flow)
             if not archive:
                 db.execute("INSERT INTO origins VALUES(?,?,?)",(name,source,dump(result["sourceMap"])))
+                db.execute("INSERT INTO proposal_dependencies VALUES(?,?,?)",
+                           (name,dump(result["dependencies"]),dump(result["operations"])))
                 if "examples" in b:
                     samples = b["examples"]
                     require(isinstance(samples,list) and len(samples)<=50 and len(dump(samples))<=64000 and
                             all(isinstance(s,dict) and "input" in s and "expected" in s for s in samples),
                             "测试示例需包含 input 和 expected")
                     db.execute("INSERT INTO proposal_examples VALUES(?,?)",(name,dump(samples)))
-            return dict(name=name,rev=1)
+            return dict(name=name,rev=1,pending=result["pending"])
 
     def api(self, user, action, b):
         if action == "mcp-tools":
@@ -394,9 +411,16 @@ class Workspace:
             if action == "read":
                 origin = db.execute("SELECT * FROM origins WHERE name=?",(name,)).fetchone()
                 examples = db.execute("SELECT samples FROM proposal_examples WHERE name=?",(name,)).fetchone()
-                return dict(rev=rev, flow=json.loads(draft["flow"]), rights=sorted(perms),
-                            origin=dict(source=origin["source"],sourceMap=json.loads(origin["mapping"]),
-                                        examples=json.loads(examples[0]) if examples else []) if origin else None,
+                flow = json.loads(draft["flow"])
+                if origin:
+                    origin = dict(source=origin["source"],sourceMap=json.loads(origin["mapping"]),
+                                  examples=json.loads(examples[0]) if examples else [])
+                    deps = db.execute("SELECT * FROM proposal_dependencies WHERE name=?",(name,)).fetchone()
+                    if deps:
+                        ops = json.loads(deps["operations"])
+                        origin.update(dependencies=json.loads(deps["refs"]),operations=ops,
+                                      **proposal.binding_status(self,user,flow,ops))
+                return dict(rev=rev, flow=flow, rights=sorted(perms),origin=origin,
                             revisions=rows(db, """SELECT rev,author,created,source FROM revisions
                                 WHERE name=? ORDER BY rev DESC""", name),
                             versions=rows(db, """SELECT version,author,created,source,coalesce(note,'') AS note

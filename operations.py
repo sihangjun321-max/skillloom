@@ -54,6 +54,10 @@ def register(store,root,name,spec):
             return json.loads(run.stdout)
 
     store.register(name,validate,lambda user:user in users,call,command=command)
+    inputs={arg[1:-1]:("object","array") for arg in args if re.fullmatch(r"<[A-Za-z_]\w*>",arg)}
+    if stdin:
+        inputs[stdin]=("array",)
+    store.service_inputs[name]=inputs
 
 
 def install(store,manifest):

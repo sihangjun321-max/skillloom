@@ -362,8 +362,17 @@ function inspector(n) {
     html+=field('每轮脚本','code',n.code,5,true)+field('停止表达式','until',n.until,3,true)+field('最多轮次','rounds',n.rounds)+note('上一轮结果传给 data。inputs["round"] 从 1 开始。达到上限仍未满足条件会报错。');
   } else if(n.type==='approval') html+=field('审批事项','message',n.message,4)+note('发布运行后，由所有者在运行详情里审批。');
   else if(n.type==='wait') html+=field('等待秒数','seconds',n.seconds)+note('无需保持浏览器打开，服务会在到期后继续。');
-  else if(n.type==='business') html+=field('服务 ID','service',n.service)+note('可用服务 · '+escapeHTML(desk.services.join('、')))+
-    '<button class="outline" id="serviceConfig">配置服务参数</button><pre>'+escapeHTML(pretty(n.config))+'</pre>';
+  else if(n.type==='business') {
+    const origin=desk.origin?.name===flow.name?desk.origin:null;
+    const options=origin?.bindings?.[n.id];
+    if(Array.isArray(options)) {
+      html+='<label class="field">绑定已授权服务<select data-field="service" '+(options.length?'':'disabled')+'>'+
+        '<option value="">待绑定</option>'+options.map(s=>'<option '+(s===n.service?'selected':'')+'>'+escapeHTML(s)+'</option>').join('')+
+        '</select></label><pre>'+escapeHTML(origin.operations[n.id])+'</pre>'+
+        note(options.length?'选择后请保存草稿。':'暂无匹配的授权服务。接入后重新打开最新草稿即可匹配。');
+    } else html+=field('服务 ID','service',n.service)+note('可用服务 · '+escapeHTML(desk.services.join('、')));
+    html+='<button class="outline" id="serviceConfig">配置服务参数</button><pre>'+escapeHTML(pretty(n.config??{}))+'</pre>';
+  }
   else if(n.type==='condition'||n.type==='branch') {
     if(n.type==='branch') html+=field('分支值 · 英文逗号分隔','cases',n.cases.join(', '));
     if(!n.rules) html+=field('Python 表达式','expression',n.expression,4,true);
@@ -627,7 +636,7 @@ $('export').onclick=async()=>{
     if(proof===run?.proof) download(blob,name+'.zip');
   } catch(e) {notify(e.message);run=null;render();}
 };
-await boot({post,escapeHTML,render,checkImport,notify,saveLocal,separateOverlaps,download,
+await boot({post,escapeHTML,render,checkImport,notify,saveLocal,separateOverlaps,download,select,
   project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project,true);},
   mutate:action=>{checkpoint();action(flow);changed();}});
 palette();
