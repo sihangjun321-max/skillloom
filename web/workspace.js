@@ -449,7 +449,7 @@ async function detail(id,back) {
 function suggest() {
   const options=profiles.slice();
   if(desk.builtinCodex && !options.some(p=>p.longProposal)) options.push(desk.builtinCodex);
-  fromSkill({app,api,profiles:options,proposalDefault:desk.proposalDefault,services:desk.services,esc,body,message,load,textMode});
+  fromSkill({app,api,profiles:options,proposalDefault:desk.proposalDefault,esc,body,message,load,textMode});
 }
 function textMode() {
   body(bar(button('convert','从 Skill 生成','chip'))+'<h3>预览 AI 编排建议</h3>'+note('只会发送填写的任务描述。请逐行审阅生成的 Python，确认后替换为新的线性草稿，不会自动运行。')+

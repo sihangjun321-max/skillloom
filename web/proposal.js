@@ -96,10 +96,10 @@ function diagram(flow,esc) {
   return html+'</svg></div>';
 }
 
-export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,message,load,textMode}) {
+export function fromSkill({app,api,profiles,proposalDefault,esc,body,message,load,textMode}) {
   body('<div id="conversion"><div class="bar"><h3>从 Skill 生成</h3><span class="spacer"></span>'+
     '<button class="chip" id="textMode">改用任务描述</button></div><div id="proposalForm">'+
-    '<div class="bar"><label class="outline uploadSkill">选择 SKILL.md 或 ZIP<input type="file" id="skillFile" accept=".md,.zip" hidden></label>'+
+    '<div class="bar"><label class="outline uploadSkill">选择 SKILL.md、ZIP 或提案备份<input type="file" id="skillFile" accept=".md,.zip,.json" hidden></label>'+
     '<button id="sampleSkill" class="chip">载入工单示例</button><small id="picked"></small></div>'+
     '<label class="field">Skill 正文<textarea id="skillSource" rows="8" class="code" placeholder="粘贴操作说明，或选择本机文件"></textarea></label>'+
     '<div class="bar"><select id="strategy" aria-label="提案方式">'+profiles.map(p=>'<option value="'+p.id+'">'+esc(p.label+' · '+p.model)+'</option>').join('')+
@@ -163,11 +163,24 @@ export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,me
   };
   $('skillFile').onchange=async()=>{
     const file=$('skillFile').files[0];if(!file)return;
+    $('skillFile').value='';
     invalidate();const ticket=generation;
     $('picked').textContent=file.name;
     try {
       if(file.size>4194304) throw Error('文件超过 4 MiB');
-      if(/\.zip$/i.test(file.name)) {
+      if(/\.json$/i.test(file.name)) {
+        const {flow,sourceMap,source,dependencies}=JSON.parse(await file.text());
+        if(!flow||!sourceMap||typeof source!=='string'||!Array.isArray(dependencies))
+          throw Error('请选择包含正文、行号与依赖的提案备份');
+        const candidate={flow,sourceMap,dependencies};
+        const p=await api('skill-proposal-check',{...candidate,source});
+        if(!root.isConnected||generation!==ticket) return;
+        $('strategy').value='review';
+        $('strategy').onchange();
+        $('skillSource').value=p.source;
+        $('manualPlan').value=pretty(candidate);
+        show(p);
+      } else if(/\.zip$/i.test(file.name)) {
         const archive=await app.post('skill-unpack',file);
         app.checkImport(archive.flow);
         archive.flow.name=archive.flow.name.slice(0,56).replace(/-+$/,'')+'-copy';
@@ -244,7 +257,9 @@ export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,me
       '<details id="advanced"><summary>'+(p.archive?'查看归档 JSON':'编辑节点、连线和原文行号 · JSON')+'</summary>'+
       '<textarea rows="12" spellcheck="false" class="code" id="planJson" '+(p.archive?'readonly':'')+'></textarea></details>'+
       '<div class="bar"><input id="draftName" aria-label="新草稿名称" placeholder="新草稿名称"><button id="recheck" class="outline">重新校验</button>'+
+      (!p.archive?'<button id="backupProposal" class="outline">下载提案备份</button>':'')+
       '<button id="saveAs" class="primary">确认另存草稿</button></div>'+
+      (p.issues.length&&!p.archive?'<p class="note">还有 '+p.issues.length+' 项待处理。可先下载含已检查正文与节点的 JSON，之后在「从 Skill 生成」中选择备份继续。修复后请重新校验。</p>':'')+
       '<small>另存不会修改原画布或发布。脱敏原文与行号仅保存在工作区，不随 ZIP 导出。</small>';
     const json=$('planJson');
     json.value=pretty({flow:f,sourceMap:p.sourceMap});
@@ -262,7 +277,7 @@ export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,me
     }
     function select(i) {
       const n=f.nodes[i];
-      const available=p.bindings?.[n.id]??services;
+      const available=p.bindings?.[n.id]??[];
       report.querySelectorAll('[data-index]').forEach(g=>g.classList.toggle('chosen',+g.dataset.index===i));
       const lines=p.sourceMap[n.id];
       highlight(Array.isArray(lines)?lines:[]);
@@ -276,16 +291,23 @@ export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,me
           esc(cited)+'</pre></div></div>':cited?'<pre>'+esc(cited)+'</pre>':'')+
         (n.rules?'<details><summary>完整节点配置</summary><pre>'+esc(pretty(n))+'</pre></details>':
           '<pre>'+esc(pretty(n))+'</pre>')+
-        (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding"><option value="">'+
+        (n.type==='business'&&!p.archive?'<label>绑定已授权服务 <select id="binding" '+(available.length?'':'disabled')+'><option value="">'+
         (available.length?'请选择':'暂无匹配的授权服务')+'</option>'+
-        available.map(s=>'<option '+(s===n.service?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label>':'');
-      if($('binding')) $('binding').onchange=()=>{
+        available.map(s=>'<option>'+esc(s)+'</option>').join('')+'</select></label>':'');
+      const binding=$('binding');
+      if(binding) {
         try {
-          const x=JSON.parse(json.value);
-          x.flow.nodes.find(row=>row.id===n.id).service=$('binding').value;
-          json.value=pretty(x);dirty();
-        } catch(e){message(e.message,true);}
-      };
+          const current=JSON.parse(json.value).flow.nodes.find(row=>row.id===n.id)?.service;
+          binding.value=available.includes(current)?current:'';
+        } catch {message('提案 JSON 格式有误，请修正后重新校验',true);}
+        binding.onchange=()=>{
+          try {
+            const x=JSON.parse(json.value);
+            x.flow.nodes.find(row=>row.id===n.id).service=binding.value;
+            json.value=pretty(x);dirty();
+          } catch(e){message(e.message,true);}
+        };
+      }
     }
     report.querySelectorAll('[data-index]').forEach(g=>{
       g.onclick=()=>select(+g.dataset.index);
@@ -305,6 +327,14 @@ export function fromSkill({app,api,profiles,proposalDefault,services,esc,body,me
       x.flow.name=$('draftName').value.trim();
       return {flow:x.flow,sourceMap:x.sourceMap,dependencies:result.dependencies,archive:result.archive,source:result.source};
     }
+    if($('backupProposal')) $('backupProposal').onclick=()=>{
+      try {
+        const {flow,sourceMap,dependencies,source}=request();
+        const backup=new Blob([JSON.stringify({flow,sourceMap,dependencies,source})],{type:'application/json'});
+        if(backup.size>4194304) throw Error('提案备份超过 4 MiB，请精简后重试');
+        app.download(backup,(flow.name||'skillloom')+'.proposal.json');
+      } catch(e){message(e.message,true);}
+    };
     display('recheck',async()=>{
       const checked=await api('skill-proposal-check',request());
       return ()=>show(checked);

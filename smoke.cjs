@@ -113,6 +113,34 @@ async function test(page) {
   await page.click('[data-warning="0"]');
   assert.match(await page.innerText('#sourcePane .mark'),/工单分级/);
   assert.match(await page.innerText('#nodeInfo'),/L1.*工单分级/);
+  await page.click('#backSource');
+  await page.selectOption('#strategy','review');
+  const cmd='python3 <skill_dir>/scripts/score.py --prism <trace> --inspect';
+  const source='检查轨迹\n'+cmd;
+  const candidate={flow:{name:'check-trace',description:'Inspect a trace',
+    nodes:[{type:'start',id:'start'},{type:'business',id:'inspect',reference:cmd},{type:'end',id:'end'}],
+    edges:[{source:'start',port:'out',target:'inspect'},{source:'inspect',port:'out',target:'end'}]},
+    sourceMap:{start:[1],inspect:[2],end:[2]}};
+  await page.fill('#skillSource',source);
+  await page.fill('#manualPlan',JSON.stringify(candidate));
+  await page.click('#sanitize');
+  await page.click('#generate');
+  await page.waitForSelector('#issues');
+  assert.equal(await page.locator('[data-problem]').count(),1);
+  await page.click('[data-problem="0"]');
+  assert(await page.isDisabled('#binding'));
+  assert(await page.isDisabled('#saveAs'));
+  await page.fill('#draftName','pending-trace');
+  const [backup]=await Promise.all([page.waitForEvent('download'),page.click('#backupProposal')]);
+  const contents=await require('node:fs/promises').readFile(await backup.path());
+  assert.equal(JSON.parse(contents).source,source);
+  await page.click('#backSource');
+  await page.setInputFiles('#skillFile',{name:backup.suggestedFilename(),mimeType:'application/json',buffer:contents});
+  await page.waitForSelector('#issues');
+  assert.equal(await page.inputValue('#draftName'),'pending-trace');
+  assert.equal(await page.locator('[data-problem]').count(),1);
+  assert(await page.isDisabled('#saveAs'));
+  assert.equal(await page.inputValue('#strategy'),'review');
   await page.click('#closeDesk');
   assert.equal(await page.locator('.node').count(),6);
 

@@ -627,7 +627,7 @@ $('export').onclick=async()=>{
     if(proof===run?.proof) download(blob,name+'.zip');
   } catch(e) {notify(e.message);run=null;render();}
 };
-await boot({post,escapeHTML,render,checkImport,notify,saveLocal,separateOverlaps,
+await boot({post,escapeHTML,render,checkImport,notify,saveLocal,separateOverlaps,download,
   project:()=>({flow,input}),load:project=>{checkpoint();replaceProject(project,true);},
   mutate:action=>{checkpoint();action(flow);changed();}});
 palette();

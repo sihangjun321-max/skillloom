@@ -16,14 +16,18 @@ SENSITIVE = re.compile(
     authorization|password|passwd|cookie|credentials?|private[_ -]?key)\b|密钥|密码|令牌|凭证)
     ["'\s]*[:=：]|\bbearer\s+|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w.-]{6,}|
     ://[^/\s]+:[^/\s]+@|(?:api[_-]?key|password|secret|token)\s+\S+""")
-REFERENCE = re.compile(r"(?i)(?:[\w./-]*scripts/[\w./-]+\b|[\w./-]+\.(?:py|sh|js|mjs|ts|rb|ps1)\b|[\w./-]+/SKILL\.md\b)")
-COMMAND = re.compile(r"""(?:^|\s|\x60)(?:bash|sh|python3?|node|ruby)\s+["']?([\w./-]+/[\w./-]+)\b""")
+SKILL_ROOT = "<skill_dir>/"
+REFERENCE = re.compile(r"(?i)(?:<skill_dir>/)?(?:[\w./-]*scripts/[\w./-]+\b|[\w./-]+\.(?:py|sh|js|mjs|ts|rb|ps1)\b|[\w./-]+/SKILL\.md\b)")
+COMMAND = re.compile(r"""(?:^|\s|\x60)(?:bash|sh|python3?|node|ruby)\s+["']?((?:(?i:<skill_dir>)/)?[\w./-]+/[\w./-]+)\b""")
 
 
 def command_key(ref):
     # This is a matching key only. Never run commands taken from a Skill.
     ref = re.sub(r"^(?:python3?|bash|sh|node|ruby)\s+","",ref.strip(" \t\x60"))
-    return re.sub(r"""^["']?(\S+?)["']?(?=\s|$)""",r"\1",ref).removeprefix("./")
+    ref = re.sub(r"""^["']?(\S+?)["']?(?=\s|$)""",r"\1",ref)
+    if ref.lower().startswith(SKILL_ROOT):
+        ref = ref[len(SKILL_ROOT):]
+    return ref.removeprefix("./")
 
 
 def operations(text):
@@ -311,6 +315,10 @@ def review(store,user,plan,source,db=None,archive=False):
                     and type(d.get("line")) is int and 1<=d["line"]<=len(lines),"请检查依赖名称与原文行号")
             line = d["line"]
             ref = match_operation(d["reference"],line_ops[line]) or d["reference"]
+            # Older previews dropped <skill_dir> but kept its slash in inferred dependencies.
+            if (ref.startswith("/") and ref not in line_ops[line] and ref[1:] in line_ops[line] and
+                    SKILL_ROOT+ref[1:].split()[0] in lines[line-1]):
+                ref = ref[1:]
             dependencies.setdefault(ref,line)
     ids = {n["id"] for n in nodes}
     by_id = {n["id"]:n for n in nodes}
@@ -371,7 +379,10 @@ def review(store,user,plan,source,db=None,archive=False):
                     restricted = matching or (operation in options and " " in operation)
                     bindings[i] = [s for s,service in store.services.items() if service[1](user) and
                                    (s in matching if restricted else s not in store.commands)]
-                    require(n.get("service"),"请绑定已授权服务 · "+ref)
+                    if not n.get("service"):
+                        hint = "请绑定已授权服务" if bindings[i] else "暂无可绑定服务，请管理员注册并授权"
+                        issue(hint+" · "+operation,i,positions[0])
+                        continue
                     require(n["service"] in bindings[i],"请核对服务权限和操作参数 · "+operation)
                 if n["type"] in ("llm","skill"):
                     require(n.get("profile") and "tools" not in n and "workflow" not in n,
@@ -381,6 +392,8 @@ def review(store,user,plan,source,db=None,archive=False):
                 validate_code(n,source)
             except (ValueError,TypeError,SyntaxError,KeyError,IndexError,AttributeError) as exc:
                 issue(str(exc),i)
+                if n["type"]=="business":
+                    continue
         try:
             store.check({"nodes":[n]},user,db)
         except PermissionError:

@@ -125,7 +125,7 @@ class Workspace:
         with self.tx() as db:
             db.executescript(SCHEMA)
         self.register("sha256", lambda c: require(c == {}, "SHA256 无参数"), lambda user: True,
-                      lambda c, x, key: hashlib.sha256(dump(x).encode()).hexdigest())
+                      lambda c, x, key: hashlib.sha256(dump(x).encode()).hexdigest(),command="sha256")
 
     @contextmanager
     def tx(self):
@@ -187,6 +187,7 @@ class Workspace:
             if n["type"] in runner.NETWORK:
                 runner.connection(n,user,self.team)
             if n["type"] == "business":
+                require(n.get("service"), "请绑定已授权服务")
                 require(n["service"] in self.services, "服务未注册")
                 validate, permitted, _, _ = self.services[n["service"]]
                 allow(permitted(user))

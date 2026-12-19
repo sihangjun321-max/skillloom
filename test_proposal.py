@@ -253,6 +253,60 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(self.api("detail",name=name,id=rid)["output"],{"score":0})
         self.assertEqual(calls,names)
 
+    def test_skill_directory_proposal_requires_seven_bindings_for_four_operations(self):
+        from test_skillloom import graph, start, end
+        commands={1:"TraceFileDownloadUrl",18:"scripts/score.py --prism <trace> --inspect",
+                  23:"scripts/score.py --prism <trace> --review-json -",30:"scripts/score.py --prism <trace>"}
+        lines=[""]*30
+        lines[0]=commands[1]
+        for line in (18,23,30):
+            lines[line-1]="`python3 <skill_dir>/"+commands[line]+"`"
+        nodes={"downloadTrace":1,"inspectTrace":18,"retryInspection":18,"scoreReview":23,
+               "rescoreReview":23,"scoreValidReview":23,"scoreWithoutReview":30}
+        chain=["start",*nodes,"end"]
+        flow=graph([start,*[(node,"business",dict(reference=lines[line-1].strip("`"))) for node,line in nodes.items()],end],
+                   list(zip(chain,chain[1:])))
+        source="\n".join(lines)
+        refs=[dict(reference=lines[line-1].strip("`"),line=line) for line in commands]
+        positions={"start":[1],"end":[30],**{node:[line] for node,line in nodes.items()}}
+        p=self.api("skill-proposal-check",source=source,flow=flow,sourceMap=positions,dependencies=refs)
+        self.assertEqual(len(p["issues"]),7,p["issues"])
+        self.assertEqual({i["node"] for i in p["issues"]},set(nodes))
+        self.assertTrue(all("绑定" in i["message"] for i in p["issues"]))
+        self.assertEqual({d["line"]:d["reference"] for d in p["dependencies"]},commands)
+        self.assertTrue(all(not p["bindings"][node] for node in nodes))
+        self.assertEqual(p["source"],source)
+        self.assertEqual(flow["nodes"][2]["reference"],lines[17].strip("`"))
+        old=[dict(reference="/"+commands[line],line=line) for line in (18,23,30)]
+        refreshed=self.api("skill-proposal-check",**{**p,"dependencies":p["dependencies"]+old})
+        self.assertEqual(refreshed["dependencies"],p["dependencies"])
+        self.assertEqual(refreshed["issues"],p["issues"])
+        with self.assertRaises(ValueError):
+            self.api("skill-proposal-save",**p)
+        for line,cmd in commands.items():
+            self.db.register("op"+str(line),lambda cfg:None,lambda u:u=="alice",
+                             lambda *a:self.fail("service ran during review"),command=cmd)
+        flow["nodes"][2]["reference"]='python3 "./scripts/score.py" --prism <trace> --inspect'
+        flow["nodes"][3]["reference"]="<skill_dir>/scripts/score.py"
+        p=self.api("skill-proposal-check",**p)
+        self.assertEqual(p["bindings"],{node:["op"+str(line)] for node,line in nodes.items()})
+        for n in flow["nodes"][1:-1]:
+            n["service"]=p["bindings"][n["id"]][0]
+        flow["nodes"][1]["service"]="sha256"
+        with self.assertRaisesRegex(ValueError,"操作参数"):
+            self.api("skill-proposal-save",**p)
+        flow["nodes"][1]["service"]="op1"
+        self.assertEqual(self.api("skill-proposal-check",**p)["issues"],[])
+        self.assertEqual(self.api("skill-proposal-save",**p)["rev"],1)
+
+    def test_skill_dir_only_normalizes_the_script_root(self):
+        cmd="scripts/score.py --prism <trace> --review-json -"
+        quoted='python3 "<skill_dir>/scripts/score.py" --prism <trace> --review-json -'
+        self.assertEqual(proposal.operations(quoted),{cmd})
+        self.assertEqual(proposal.command_key(quoted),cmd)
+        for ref in ("/"+cmd,"../"+cmd,"<other>/"+cmd,cmd.replace("<trace>","<other>"),cmd+" --inspect"):
+            self.assertIsNone(proposal.match_operation(ref,{cmd}))
+
     def test_omitted_command_cannot_be_satisfied_by_same_path(self):
         p=self.proposal()
         p["source"]+="\npython3 scripts/calc.py --mode a\npython3 scripts/calc.py --mode b"
